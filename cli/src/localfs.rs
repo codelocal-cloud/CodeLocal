@@ -2,6 +2,7 @@
 //! There is intentionally no network handler or process execution entrypoint here.
 //! All access requires a local workspace grant and is read-only.
 mod edit;
+mod git;
 mod index;
 mod lsp;
 mod search;

@@ -135,9 +135,53 @@ fn estimate_payload(value: &Value) -> (i64, i64) {
 }
 
 fn tools() -> Value {
-    json!({"tools":[{"name":"workspace","description":"List only your registered workspace metadata. No filesystem or remote execution is available.",
-        "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list"]}},"required":["action"],"additionalProperties":false},
+    json!({"tools":[{"name":"workspace","description":"List or inspect your registered workspace metadata by exact workspaceKey. No filesystem or remote execution is available.",
+        "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","info"]},"workspaceKey":{"type":"string","minLength":1,"maxLength":512}},"required":["action"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}]})
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorkspaceAction<'a> {
+    List,
+    Info(&'a str),
+}
+
+fn workspace_action(args: &Value) -> Option<WorkspaceAction<'_>> {
+    let obj = args.as_object()?;
+    match args["action"].as_str()? {
+        "list" if obj.len() == 1 => Some(WorkspaceAction::List),
+        "info" if obj.len() == 2 => {
+            let key = args["workspaceKey"].as_str()?;
+            let (device, workspace) = key.rsplit_once("::")?;
+            if key.len() > 512
+                || device.is_empty()
+                || device.chars().any(char::is_control)
+                || !crate::runtime::valid_workspace_id(workspace)
+            {
+                return None;
+            }
+            Some(WorkspaceAction::Info(key))
+        }
+        _ => None,
+    }
+}
+
+fn exact_key(device: &str, workspace: &str) -> String {
+    format!("{device}::{workspace}")
+}
+
+fn select_workspace(catalog: &Value, key: &str) -> Option<Value> {
+    let mut items = catalog["items"]
+        .as_array()?
+        .iter()
+        .filter(|w| w["workspaceKey"].as_str() == Some(key));
+    let selected = items.next()?.clone();
+    if items.next().is_some() {
+        return None;
+    }
+    Some(
+        json!({"workspace":selected,"remoteExecutionAvailable":false,"coverage":"registered_metadata_only"}),
+    )
 }
 
 async fn workspace_list(store: &AuthStore, user: &str) -> Result<Value, ()> {
@@ -162,7 +206,7 @@ async fn workspace_list(store: &AuthStore, user: &str) -> Result<Value, ()> {
             .get(&w.credential_id)
             .and_then(Option::as_ref)
             .is_some_and(|lease| lease.workspace_ids.contains(&w.workspace_id));
-        items.push(json!({"deviceId":w.device_id,"deviceName":w.device_name,
+        items.push(json!({"workspaceKey":exact_key(&w.device_id,&w.workspace_id),"deviceId":w.device_id,"deviceName":w.device_name,
             "workspaceId":w.workspace_id,"workspaceName":w.workspace_name,
             "runtimeOnline":online,"status":if online {"active"}else{"offline"}}));
     }
@@ -228,18 +272,38 @@ pub async fn post(State(config): State<AuthConfig>, headers: HeaderMap, body: By
         "tools/list" => success(id, tools()),
         "tools/call" => {
             let params = &request["params"];
-            if params["name"] != "workspace" || params["arguments"] != json!({"action":"list"}) {
-                return fail(id, -32602, "Only workspace list is available");
+            if params["name"] != "workspace" {
+                return fail(id, -32602, "Only workspace metadata tools are available");
             }
+            let Some(action) = workspace_action(&params["arguments"]) else {
+                return fail(id, -32602, "Invalid workspace list/info arguments");
+            };
             let Some(store) = &config.store else {
                 return fail(id, -32603, "Store unavailable");
             };
-            let result = match workspace_list(store, &user).await {
-                Ok(result) => {
-                    json!({"content":[{"type":"text","text":result.to_string()}],"isError":false})
-                }
+            let catalog = match workspace_list(store, &user).await {
+                Ok(v) => v,
                 Err(()) => return fail(id, -32603, "Workspace catalog unavailable"),
             };
+            let (data, device_id, workspace_id) = match action {
+                WorkspaceAction::List => (catalog, String::new(), String::new()),
+                WorkspaceAction::Info(key) => {
+                    let Some(data) = select_workspace(&catalog, key) else {
+                        return fail(id, -32602, "Workspace not found or not authorized");
+                    };
+                    let device = data["workspace"]["deviceId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let workspace = data["workspace"]["workspaceId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    (data, device, workspace)
+                }
+            };
+            let result =
+                json!({"content":[{"type":"text","text":data.to_string()}],"isError":false});
             // Meter the actual successful tool payload, not provider billing or
             // authentication traffic. Persist before returning a successful result.
             let (input_bytes, input_tokens_est) = estimate_payload(&params["arguments"]);
@@ -252,8 +316,8 @@ pub async fn post(State(config): State<AuthConfig>, headers: HeaderMap, body: By
             let event = crate::store::McpUsageEvent {
                 event_id: &event_id,
                 user_id: &user,
-                device_id: "",
-                workspace_id: "",
+                device_id: &device_id,
+                workspace_id: &workspace_id,
                 tool: "workspace",
                 calls: 1,
                 input_bytes,
@@ -286,6 +350,38 @@ mod tests {
     }
 
     #[test]
+    fn workspace_info_never_guesses_or_matches_partial_keys() {
+        assert_eq!(
+            workspace_action(&json!({"action":"list"})),
+            Some(WorkspaceAction::List)
+        );
+        assert_eq!(
+            workspace_action(&json!({"action":"info","workspaceKey":"mac::repo"})),
+            Some(WorkspaceAction::Info("mac::repo"))
+        );
+        for args in [
+            json!({"action":"info","workspaceKey":"repo"}),
+            json!({"action":"info","workspaceKey":"mac::../repo"}),
+            json!({"action":"info","workspaceKey":"mac::repo","path":"private"}),
+            json!({"action":"list","workspaceKey":"mac::repo"}),
+            json!({"action":"select","workspaceKey":"mac::repo"}),
+        ] {
+            assert!(workspace_action(&args).is_none());
+        }
+        let items = json!({"items":[{"workspaceKey":"mac::repo","deviceId":"mac","workspaceId":"repo"},
+            {"workspaceKey":"pc::repo","deviceId":"pc","workspaceId":"repo"}]});
+        assert_eq!(
+            select_workspace(&items, "pc::repo").unwrap()["workspace"]["deviceId"],
+            "pc"
+        );
+        assert!(select_workspace(&items, "repo").is_none());
+        assert!(select_workspace(&items, "other::repo").is_none());
+        let ambiguous =
+            json!({"items":[{"workspaceKey":"mac::repo"},{"workspaceKey":"mac::repo"}]});
+        assert!(select_workspace(&ambiguous, "mac::repo").is_none());
+    }
+
+    #[test]
     fn catalog_exposes_only_read_only_metadata() {
         let catalog = tools();
         let list = catalog["tools"].as_array().unwrap();
@@ -293,7 +389,7 @@ mod tests {
         assert_eq!(list[0]["name"], "workspace");
         assert_eq!(
             list[0]["inputSchema"]["properties"]["action"]["enum"],
-            json!(["list"])
+            json!(["list", "info"])
         );
     }
 }

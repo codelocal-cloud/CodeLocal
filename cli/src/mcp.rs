@@ -133,6 +133,12 @@ fn catalog(semantic: bool) -> Value {
             "annotations":{"readOnlyHint":true}
         },
         {
+            "name":"codelocal_git_revision",
+            "description":"Read root checkout HEAD/branch reference after exact local human approval; no Git process, object verification, working tree status or mutations",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":true}
+        },
+        {
             "name":"codelocal_project_map",
             "description":"Scan a granted workspace for bounded project structure, language counts, manifest and entrypoint paths after human approval; no file contents",
             "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},
@@ -277,6 +283,14 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
             Ok(json!({"workspaces":grants.iter().map(|w| json!({
                 "workspaceId":w.workspace_id,"workspaceName":w.workspace_name
             })).collect::<Vec<_>>()}))
+        }
+        "codelocal_git_revision" => {
+            let input: MapInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid Git revision arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(reader.git_revision()?)
+                .map_err(|_| "could not serialize Git revision".into())
         }
         "codelocal_project_map" => {
             let input: MapInput =
@@ -485,7 +499,10 @@ fn gated_call(
     if semantic_tool(name) && !semantic {
         return Err("semantic MCP is disabled; start local MCP with --semantic explicitly".into());
     }
-    if name == "codelocal_brain_memories" {
+    if name == "codelocal_git_revision" {
+        let _: MapInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid Git revision arguments")?;
+    } else if name == "codelocal_brain_memories" {
         let input: DependencyInput =
             serde_json::from_value(args.clone()).map_err(|_| "invalid brain memory arguments")?;
         if !(1..=32).contains(&input.max_results.unwrap_or(8)) {
@@ -524,6 +541,7 @@ fn gated_call(
             | "codelocal_local_read_many"
             | "codelocal_local_search"
             | "codelocal_project_map"
+            | "codelocal_git_revision"
             | "codelocal_symbol_search"
             | "codelocal_dependency_map"
             | "codelocal_rust_semantic"
@@ -631,6 +649,44 @@ mod tests {
         let grant = registry.grant(project).unwrap();
         (temp, registry, grant.workspace_id)
     }
+    #[cfg(unix)]
+    #[test]
+    fn git_revision_requires_exact_human_approval() {
+        let (temp, registry, id) = setup();
+        let git = temp.path().join("project/.git");
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/beta\n").unwrap();
+        fs::write(git.join("refs/heads/beta"), "a".repeat(40)).unwrap();
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "f".repeat(32);
+        let mut req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"codelocal_git_revision","arguments":{"workspaceId":id}}});
+        let pending = dispatch_mode(&req, &registry, &approvals, &session, false).unwrap();
+        let data: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(data["executionStarted"], false);
+        assert!(!pending.to_string().contains(&"a".repeat(40)));
+        let ticket = data["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        req["params"]["approvalId"] = json!(ticket);
+        let mut bad = req.clone();
+        bad["params"]["arguments"]["path"] = json!("../outside");
+        assert_eq!(
+            dispatch_mode(&bad, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+        let res = dispatch_mode(&req, &registry, &approvals, &session, false).unwrap();
+        let data: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["branch"], "beta");
+        assert_eq!(data["commit"], "a".repeat(40));
+        assert_eq!(
+            dispatch_mode(&req, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+    }
+
     #[test]
     fn semantic_mcp_is_opt_in_and_requires_exact_single_use_approval() {
         let (_temp, registry, id) = setup();
@@ -641,8 +697,8 @@ mod tests {
         let disabled = dispatch_mode(&request, &registry, &approvals, &session, false).unwrap();
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
-        assert_eq!(catalog(false).as_array().unwrap().len(), 8);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 12);
+        assert_eq!(catalog(false).as_array().unwrap().len(), 9);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 13);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -847,7 +903,7 @@ mod tests {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
         assert!(names.contains(&"codelocal_symbol_search"));
         assert!(names.contains(&"codelocal_dependency_map"));
         assert!(

@@ -1947,6 +1947,35 @@ mod tests {
         assert_eq!(live_catalog["items"][0]["runtimeOnline"], true);
         assert!(!live_catalog.to_string().contains("credentialId"));
         assert!(!live_catalog.to_string().contains("guest-only-repo"));
+        let key = format!("{}::my-beta-workspace", device.device_id);
+        assert_eq!(live_catalog["items"][0]["workspaceKey"], key);
+        let info_request = |workspace_key: &str| {
+            serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call",
+            "params":{"name":"workspace","arguments":{"action":"info","workspaceKey":workspace_key}}})
+        };
+        let response = app
+            .clone()
+            .oneshot(mcp_call(&isolation_access, info_request(&key)))
+            .await
+            .unwrap();
+        let info: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(info["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["workspace"]["workspaceKey"], key);
+        assert_eq!(data["workspace"]["runtimeOnline"], true);
+        assert_eq!(data["remoteExecutionAvailable"], false);
+        let foreign_key = format!("{}::guest-only-repo", guest_device.device_id);
+        let response = app
+            .clone()
+            .oneshot(mcp_call(&isolation_access, info_request(&foreign_key)))
+            .await
+            .unwrap();
+        let rejected: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(rejected["error"]["code"], -32602);
         let live_overview = integration_overview(&app, &combined).await;
         assert_eq!(live_overview["devices"]["paired"], 1);
         assert_eq!(live_overview["devices"]["online"], 1);
@@ -1961,7 +1990,7 @@ mod tests {
             live_overview["workspaces"]["recent"][0]["runtimeOnline"],
             true
         );
-        assert_eq!(live_overview["usage"]["last24h"]["calls"], 4);
+        assert_eq!(live_overview["usage"]["last24h"]["calls"], 5);
         assert!(!live_overview.to_string().contains("secret_hash"));
         assert!(!live_overview.to_string().contains("credentialId"));
         assert!(!live_overview.to_string().contains("publicKey"));
@@ -2048,7 +2077,7 @@ mod tests {
         assert_eq!(revoked_overview["devices"]["paired"], 0);
         assert_eq!(revoked_overview["devices"]["online"], 0);
         assert_eq!(revoked_overview["workspaces"]["total"], 0);
-        assert_eq!(revoked_overview["usage"]["allTime"]["calls"], 4);
+        assert_eq!(revoked_overview["usage"]["allTime"]["calls"], 5);
         let admin_after = admin_app.clone().oneshot(admin_request()).await.unwrap();
         assert_eq!(admin_after.status(), StatusCode::OK);
         let admin_after_bytes = admin_after.into_body().collect().await.unwrap().to_bytes();

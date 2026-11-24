@@ -22,6 +22,7 @@ Available in isolated Rust beta:
   codelocal login --force            Re-pair and replace saved beta credential
   codelocal sync                     Sync signed workspace metadata to beta cloud
   codelocal logout                   Signed beta credential revoke + local sign-out
+  codelocal git-revision <id>        Inspect root Git HEAD/branch ref (local, read-only)
   codelocal project-map <id>         Inspect bounded project structure locally
   codelocal source-index <id> <file>  List lexical symbols and import candidates
   codelocal symbol-search <id> <name> [limit]  Find exact declaration candidates
@@ -365,6 +366,17 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        "git-revision" if args.len() == 2 => {
+            let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+            let reader =
+                LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
+            let result = reader.git_revision()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
             );
             Ok(())
         }
