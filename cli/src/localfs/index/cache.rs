@@ -174,7 +174,7 @@ impl ScanCache {
 
 // Initially Unix-only; Windows ACL and reparse-point parity is not claimed.
 #[cfg(unix)]
-fn private_state_dir(state: &Path, root: &Path) -> Option<std::path::PathBuf> {
+pub(super) fn private_state_dir(state: &Path, root: &Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(state).ok()?;
     if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
@@ -188,7 +188,7 @@ fn private_state_dir(state: &Path, root: &Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn private_state_dir(_state: &Path, _root: &Path) -> Option<std::path::PathBuf> {
+pub(super) fn private_state_dir(_state: &Path, _root: &Path) -> Option<std::path::PathBuf> {
     None
 }
 

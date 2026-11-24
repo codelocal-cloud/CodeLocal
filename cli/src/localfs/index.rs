@@ -3,6 +3,7 @@ use super::search::{MAX_WALK_DEPTH, MAX_WALK_ENTRIES};
 use super::{LocalReadError, LocalReader, Result, bounded_bytes, open_beneath, validated_segments};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub(super) mod brain;
 pub(crate) mod cache;
 use std::{collections::BTreeSet, path::Path};
 
@@ -396,6 +397,14 @@ fn relative_candidates(source: &str, reference: &str, files: &BTreeSet<String>) 
 
 impl LocalReader {
     fn scan_workspace_sources(&self, mut visit: impl FnMut(SourceIndex)) -> Result<ScanStats> {
+        self.scan_sources_with_fingerprint(false, |index, _, _| visit(index))
+    }
+
+    fn scan_sources_with_fingerprint(
+        &self,
+        fingerprint: bool,
+        mut visit: impl FnMut(SourceIndex, String, u64),
+    ) -> Result<ScanStats> {
         let mut stats = ScanStats::default();
         let mut cache = cache::ScanCache::start(self);
         for entry in self.walk() {
@@ -466,16 +475,18 @@ impl LocalReader {
                 stats.truncated = true;
                 continue;
             };
+            let digest = if fingerprint || cache.is_some() {
+                hex::encode(Sha256::digest(&bytes))
+            } else {
+                String::new()
+            };
             let index = match cache.as_mut() {
-                Some(cache) => {
-                    let digest = hex::encode(Sha256::digest(&bytes));
-                    cache.index(path, lang, text, digest)
-                }
+                Some(cache) => cache.index(path, lang, text, digest.clone()),
                 None => analyze(path, lang, text),
             };
             stats.indexed_files += 1;
             stats.truncated |= index.truncated;
-            visit(index);
+            visit(index, digest, bytes.len() as u64);
         }
         stats.cache = cache.map(|cache| cache.finish(self));
         Ok(stats)

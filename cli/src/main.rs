@@ -32,6 +32,9 @@ Available in isolated Rust beta:
   codelocal lsp-references <id> <file> <line> <column>  Same-file Rust references (UTF-16)
   codelocal lsp-hover <id> <file> <line> <column>       Rust Analyzer hover text (local)
   codelocal lsp-graph <id> <root.rs> <file.rs> <line> <column> <definition|references|callers|callees> [extra.rs...]
+  codelocal brain-refresh <id>      Persist a bounded local source manifest and delta
+  codelocal brain-graph <id>        Inspect a fresh lexical candidate knowledge graph
+  codelocal brain-clear             Delete the local manifest baseline
   codelocal index-cache-clear        Delete the optional local beta index cache
   codelocal local-info <id> <file>   Inspect local file metadata inside a granted workspace
   codelocal local-read <id> <file>   Read bounded local text (no network)
@@ -193,6 +196,28 @@ fn run(args: &[String]) -> Result<(), String> {
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
             );
+            Ok(())
+        }
+        "brain-refresh" | "brain-graph" if args.len() == 2 => {
+            let registry = Registry::beta_default().map_err(|err| err.to_string())?;
+            let reader =
+                LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
+            let result = if command == "brain-refresh" {
+                reader.brain_refresh()?
+            } else {
+                reader.brain_graph()?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        "brain-clear" if args.len() == 1 => {
+            let registry = Registry::beta_default().map_err(|err| err.to_string())?;
+            let removed = codelocal::localfs::clear_brain_manifest(registry.state_dir())
+                .map_err(|err| err.to_string())?;
+            println!("{}", json!({"removed":removed}));
             Ok(())
         }
         "index-cache-clear" if args.len() == 1 => {

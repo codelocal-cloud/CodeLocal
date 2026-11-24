@@ -6,6 +6,7 @@ mod index;
 mod lsp;
 mod search;
 pub use edit::EditResult;
+pub use index::brain::clear_manifest as clear_brain_manifest;
 pub use index::{DependencyMap, SourceIndex, SymbolSearch};
 pub use lsp::{RustGraphQuery, RustLspQuery};
 
