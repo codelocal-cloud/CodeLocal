@@ -27,6 +27,7 @@ Available in isolated Rust beta:
   codelocal symbol-search <id> <name> [limit]  Find exact declaration candidates
   codelocal dependency-map <id> [limit]        Map bounded import candidates
   codelocal lsp-symbols <id> <file>           Rust Analyzer document symbols (local)
+  codelocal lsp-diagnostics <id> <file>       Rust Analyzer diagnostic snapshot (local)
   codelocal lsp-definition <id> <file> <line> <column>   Same-file Rust definition (UTF-16)
   codelocal lsp-references <id> <file> <line> <column>  Same-file Rust references (UTF-16)
   codelocal lsp-hover <id> <file> <line> <column>       Rust Analyzer hover text (local)
@@ -142,9 +143,9 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "lsp-symbols" | "lsp-definition" | "lsp-references" | "lsp-hover"
-            if (command == "lsp-symbols" && args.len() == 3)
-                || (command != "lsp-symbols" && args.len() == 5) =>
+        "lsp-symbols" | "lsp-diagnostics" | "lsp-definition" | "lsp-references" | "lsp-hover"
+            if (matches!(command, "lsp-symbols" | "lsp-diagnostics") && args.len() == 3)
+                || (!matches!(command, "lsp-symbols" | "lsp-diagnostics") && args.len() == 5) =>
         {
             use codelocal::localfs::RustLspQuery;
             let registry = Registry::beta_default().map_err(|err| err.to_string())?;
@@ -152,6 +153,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
             let query = if command == "lsp-symbols" {
                 RustLspQuery::Symbols
+            } else if command == "lsp-diagnostics" {
+                RustLspQuery::Diagnostics
             } else {
                 let line = args[3].parse::<u64>().map_err(|_| "invalid line")?;
                 let column = args[4].parse::<u64>().map_err(|_| "invalid column")?;

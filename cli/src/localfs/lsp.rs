@@ -18,6 +18,7 @@ const HOVER_CAP: usize = 8192;
 #[derive(Clone, Copy, Debug)]
 pub enum RustLspQuery {
     Symbols,
+    Diagnostics,
     Definition(u64, u64),
     References(u64, u64),
     Hover(u64, u64),
@@ -26,13 +27,14 @@ pub enum RustLspQuery {
 impl RustLspQuery {
     fn point(self) -> Option<(u64, u64)> {
         match self {
-            Self::Symbols => None,
+            Self::Symbols | Self::Diagnostics => None,
             Self::Definition(l, c) | Self::References(l, c) | Self::Hover(l, c) => Some((l, c)),
         }
     }
     fn method(self) -> &'static str {
         match self {
             Self::Symbols => "textDocument/documentSymbol",
+            Self::Diagnostics => "textDocument/diagnostic",
             Self::Definition(..) => "textDocument/definition",
             Self::References(..) => "textDocument/references",
             Self::Hover(..) => "textDocument/hover",
@@ -295,6 +297,65 @@ fn hover_result(result: &Value, text: &str) -> (Vec<Value>, bool) {
     )
 }
 
+const DIAGNOSTIC_MESSAGE_CAP: usize = 2048;
+
+fn diagnostic_items(value: &Value, text: &str) -> Result<(Vec<Value>, bool), String> {
+    let items = value.as_array().ok_or("invalid LSP diagnostic items")?;
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for item in items {
+        if matches.len() >= RESULT_CAP {
+            truncated = true;
+            break;
+        }
+        let (Some(range), Some(message)) =
+            (safe_range(&item["range"], text), item["message"].as_str())
+        else {
+            truncated = true;
+            continue;
+        };
+        let mut bounded = String::new();
+        let mut message_truncated = false;
+        for ch in message.chars() {
+            if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                continue;
+            }
+            if bounded.len() + ch.len_utf8() > DIAGNOSTIC_MESSAGE_CAP {
+                message_truncated = true;
+                break;
+            }
+            bounded.push(ch);
+        }
+        if bounded.trim().is_empty() {
+            truncated = true;
+            continue;
+        }
+        let severity = match item["severity"].as_u64() {
+            Some(1) => "error",
+            Some(2) => "warning",
+            Some(3) => "information",
+            Some(4) => "hint",
+            _ => "unknown",
+        };
+        let code = if let Some(number) = item["code"].as_i64() {
+            json!(number)
+        } else if let Some(code) = item["code"].as_str().filter(|c| {
+            !c.is_empty()
+                && c.len() <= 128
+                && c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':'))
+        }) {
+            json!(code)
+        } else {
+            Value::Null
+        };
+        truncated |= message_truncated;
+        matches.push(json!({"range":range,"severity":severity,"message":bounded,
+            "messageTruncated":message_truncated,"code":code}));
+    }
+    Ok((matches, truncated))
+}
+
 fn exchange(
     mut input: impl Write,
     mut output: impl BufRead,
@@ -312,9 +373,9 @@ fn exchange(
         "initialize",
         json!({
             "processId":null,"rootUri":root,"workspaceFolders":[{"uri":root,"name":"isolated"}],
-            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["plaintext"]}}},
+            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["plaintext"]},"diagnostic":{"dynamicRegistration":false,"relatedDocumentSupport":false}}},
             "initializationOptions":{"linkedProjects":[project],"cargo":{"buildScripts":{"enable":false},"autoreload":false,"sysroot":null},
-                "procMacro":{"enable":false},"checkOnSave":false,"diagnostics":{"enable":false}}
+                "procMacro":{"enable":false},"checkOnSave":false,"diagnostics":{"enable":matches!(query,RustLspQuery::Diagnostics)}}
         }),
     )?;
     if init["capabilities"]["positionEncoding"]
@@ -331,16 +392,26 @@ fn exchange(
         &mut input,
         &json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":document,"languageId":"rust","version":1,"text":text}}}),
     )?;
+    if matches!(query, RustLspQuery::Diagnostics)
+        && init["capabilities"]["diagnosticProvider"].is_null()
+    {
+        return Err("Rust Analyzer does not advertise pull diagnostics".into());
+    }
     let method = query.method();
     let mut params = json!({"textDocument":{"uri":document}});
+    if matches!(query, RustLspQuery::Diagnostics)
+        && let Some(identifier) = init["capabilities"]["diagnosticProvider"]["identifier"].as_str()
+    {
+        params["identifier"] = json!(identifier);
+    }
     if let Some((line, column)) = point {
         params["position"] = json!({"line":line,"character":column});
     }
     if matches!(query, RustLspQuery::References(..)) {
         params["context"] = json!({"includeDeclaration":true});
     }
-    // Rust Analyzer loads the synthetic project asynchronously. Retry only
-    // transient cancellations or an empty definition during bounded startup.
+    // Rust Analyzer loads the synthetic project asynchronously. Retry transient
+    // cancellations and empty point/diagnostic results during bounded startup.
     let mut result = Value::Null;
     for attempt in 0..8 {
         if attempt != 0 {
@@ -348,9 +419,12 @@ fn exchange(
         }
         match request(&mut input, &mut output, 2 + attempt, method, params.clone()) {
             Ok(value) => {
-                let empty = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+                let diagnostics = matches!(query, RustLspQuery::Diagnostics);
+                let empty = value.is_null()
+                    || value.as_array().is_some_and(Vec::is_empty)
+                    || (diagnostics && value["items"].as_array().is_some_and(Vec::is_empty));
                 result = value;
-                if point.is_none() || !empty {
+                if (point.is_none() && !diagnostics) || !empty {
                     break;
                 }
             }
@@ -365,7 +439,12 @@ fn exchange(
             Err(error) => return Err(error),
         }
     }
-    let (matches, truncated) = if matches!(query, RustLspQuery::Hover(..)) {
+    let (matches, truncated) = if matches!(query, RustLspQuery::Diagnostics) {
+        if result["kind"] != "full" {
+            return Err("expected full LSP diagnostic report".into());
+        }
+        diagnostic_items(&result["items"], &text)?
+    } else if matches!(query, RustLspQuery::Hover(..)) {
         hover_result(&result, &text)
     } else if point.is_some() {
         definitions(&result, &document, &text)
@@ -383,9 +462,12 @@ fn exchange(
         }
         (symbols, truncated)
     };
-    Ok(
-        json!({"provider":"rust-analyzer","scope":"isolated_single_document","positionEncoding":"utf-16","matches":matches,"truncated":truncated}),
-    )
+    let mut output = json!({"provider":"rust-analyzer","scope":"isolated_single_document","positionEncoding":"utf-16","matches":matches,"truncated":truncated});
+    if matches!(query, RustLspQuery::Diagnostics) {
+        output["coverage"] = json!("native_analyzer_snapshot");
+        output["complete"] = json!(false);
+    }
+    Ok(output)
 }
 
 impl LocalReader {
@@ -427,14 +509,25 @@ impl LocalReader {
                 Ok((line, col))
             })
             .transpose()?;
-        let temp = tempfile::tempdir().map_err(|_| "LSP temporary directory unavailable")?;
+        let temp = tempfile::Builder::new()
+            .prefix("codelocal-lsp-")
+            .tempdir()
+            .map_err(|_| "LSP temporary directory unavailable")?;
         let root =
             std::fs::canonicalize(temp.path()).map_err(|_| "LSP temporary root unavailable")?;
         let source = root.join("lib.rs");
         let project = root.join("rust-project.json");
         std::fs::write(&source, &text).map_err(|_| "LSP temporary source write failed")?;
-        std::fs::write(&project,json!({"crates":[{"root_module":source,"edition":"2024","deps":[],"cfg":[],"env":{},"is_workspace_member":true}]}).to_string())
-            .map_err(|_| "LSP temporary project write failed")?;
+        let project = if matches!(query, RustLspQuery::Diagnostics) {
+            let manifest = root.join("Cargo.toml");
+            std::fs::write(&manifest, "[package]\nname = \"codelocal_lsp_snapshot\"\nversion = \"0.0.0\"\nedition = \"2024\"\nautobins = false\nbuild = false\n[lib]\npath = \"lib.rs\"\n[workspace]\n")
+                .map_err(|_| "LSP synthetic manifest write failed")?;
+            manifest
+        } else {
+            std::fs::write(&project,json!({"crates":[{"root_module":source,"edition":"2024","deps":[],"cfg":[],"env":{},"is_workspace_member":true}]}).to_string())
+                .map_err(|_| "LSP temporary project write failed")?;
+            project
+        };
         let root_uri = uri(&root)?;
         let document = uri(&source)?;
         let project = project
@@ -546,6 +639,86 @@ mod tests {
         );
         assert!(reader.rust_lsp("../outside.rs", None).is_err());
         assert!(reader.rust_lsp("main.rs", Some((99, 1))).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires locally installed rust-analyzer; run explicitly"]
+    fn real_rust_analyzer_diagnostics() {
+        use crate::workspace::Registry;
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("broken.rs"), "fn broken() { let x = ; }\n").unwrap();
+        std::fs::write(project.join("typed.rs"), "pub fn typed() -> i32 { true }\n").unwrap();
+        std::fs::write(project.join("clean.rs"), "pub fn clean() -> i32 { 42 }\n").unwrap();
+        let registry = Registry::new(temp.path().join("state"));
+        let grant = registry.grant(&project).unwrap();
+        let reader = LocalReader::from_registry(&registry, &grant.workspace_id).unwrap();
+        let result = reader
+            .rust_lsp_query("broken.rs", RustLspQuery::Diagnostics)
+            .unwrap();
+        assert!(
+            result["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["severity"] == "error"),
+            "{result}"
+        );
+        let typed = reader
+            .rust_lsp_query("typed.rs", RustLspQuery::Diagnostics)
+            .unwrap();
+        assert!(
+            typed["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["severity"] == "error"),
+            "{typed}"
+        );
+        let clean = reader
+            .rust_lsp_query("clean.rs", RustLspQuery::Diagnostics)
+            .unwrap();
+        assert!(
+            clean["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["severity"] != "error"),
+            "{clean}"
+        );
+        assert_eq!(clean["complete"], false);
+    }
+
+    #[test]
+    fn diagnostics_are_bounded_normalized_and_range_checked() {
+        let range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":1}});
+        let items = json!([
+            {"range":range,"message":"syntax error","severity":1,"code":"syntax-error"},
+            {"range":range,"message":format!("x\u{001b}{}", "😀".repeat(1000)),"severity":2,"code":123},
+            {"range":range,"message":"info","severity":3},
+            {"range":range,"message":"hint","severity":4},
+            {"range":range,"message":"unknown"},
+            {"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"message":"invalid"}
+        ]);
+        let (matches, truncated) = diagnostic_items(&items, "x").unwrap();
+        assert_eq!(matches.len(), 5);
+        assert_eq!(matches[0]["severity"], "error");
+        assert_eq!(matches[0]["code"], "syntax-error");
+        assert_eq!(matches[1]["severity"], "warning");
+        assert_eq!(matches[1]["code"], 123);
+        assert!(matches[1]["message"].as_str().unwrap().len() <= DIAGNOSTIC_MESSAGE_CAP);
+        assert!(!matches[1]["message"].as_str().unwrap().contains('\u{001b}'));
+        assert_eq!(matches[1]["messageTruncated"], true);
+        assert_eq!(matches[2]["severity"], "information");
+        assert_eq!(matches[3]["severity"], "hint");
+        assert_eq!(matches[4]["severity"], "unknown");
+        assert!(truncated);
+        let many = Value::Array(vec![items[0].clone(); RESULT_CAP + 1]);
+        let (matches, truncated) = diagnostic_items(&many, "x").unwrap();
+        assert_eq!(matches.len(), RESULT_CAP);
+        assert!(truncated);
+        assert!(diagnostic_items(&Value::Null, "x").is_err());
     }
 
     #[test]
