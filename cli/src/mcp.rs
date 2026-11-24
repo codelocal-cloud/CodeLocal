@@ -3,7 +3,7 @@
 //! All filesystem tools require a user-granted beta workspace.
 use crate::{
     approvals::{ApprovalStore, Decision, fresh_session},
-    localfs::LocalReader,
+    localfs::{LocalReader, RustGraphQuery, RustLspQuery},
     workspace::Registry,
 };
 use serde::Deserialize;
@@ -59,8 +59,67 @@ struct DependencyInput {
     max_results: Option<usize>,
 }
 
-fn catalog() -> Value {
-    json!([
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SemanticInput {
+    workspace_id: String,
+    path: String,
+    action: String,
+    line: Option<u64>,
+    column: Option<u64>,
+}
+
+impl SemanticInput {
+    fn query(&self) -> Result<RustLspQuery, String> {
+        match (self.action.as_str(), self.line, self.column) {
+            ("symbols", None, None) => Ok(RustLspQuery::Symbols),
+            ("diagnostics", None, None) => Ok(RustLspQuery::Diagnostics),
+            ("definition", Some(l), Some(c)) if l > 0 && c > 0 => {
+                Ok(RustLspQuery::Definition(l, c))
+            }
+            ("references", Some(l), Some(c)) if l > 0 && c > 0 => {
+                Ok(RustLspQuery::References(l, c))
+            }
+            ("hover", Some(l), Some(c)) if l > 0 && c > 0 => Ok(RustLspQuery::Hover(l, c)),
+            _ => Err("invalid semantic action or position".into()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GraphInput {
+    workspace_id: String,
+    root_path: String,
+    path: String,
+    action: String,
+    line: u64,
+    column: u64,
+    #[serde(default)]
+    additional_paths: Vec<String>,
+}
+
+impl GraphInput {
+    fn query(&self) -> Result<RustGraphQuery, String> {
+        if self.line == 0 || self.column == 0 || self.additional_paths.len() > 30 {
+            return Err("invalid graph position or path count".into());
+        }
+        match self.action.as_str() {
+            "definition" => Ok(RustGraphQuery::Definition),
+            "references" => Ok(RustGraphQuery::References),
+            "callers" => Ok(RustGraphQuery::Callers),
+            "callees" => Ok(RustGraphQuery::Callees),
+            _ => Err("invalid graph action".into()),
+        }
+    }
+}
+
+fn semantic_tool(name: &str) -> bool {
+    matches!(name, "codelocal_rust_semantic" | "codelocal_rust_graph")
+}
+
+fn catalog(semantic: bool) -> Value {
+    let mut tools = json!([
         {
             "name":"codelocal_workspace_list",
             "description":"List explicitly granted beta workspace IDs and names without local paths",
@@ -143,7 +202,36 @@ fn catalog() -> Value {
             },
             "annotations":{"readOnlyHint":true}
         }
-    ])
+    ]);
+    if semantic {
+        let extra = json!([
+            {"name":"codelocal_rust_semantic",
+             "description":"Opt-in local Rust Analyzer snapshot: symbols, diagnostics, same-file definition, references and hover. Requires exact human approval; not a complete compiler check.",
+             "inputSchema":{"type":"object","properties":{
+                 "workspaceId":{"type":"string"},"path":{"type":"string"},
+                 "action":{"type":"string","enum":["symbols","diagnostics","definition","references","hover"]},
+                 "line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1}},
+                 "required":["workspaceId","path","action"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true}},
+            {"name":"codelocal_rust_graph",
+             "description":"Opt-in local Rust Analyzer graph over explicitly selected Rust files. Positions are 1-based UTF-16; exact human approval is required. Partial graph only.",
+             "inputSchema":{"type":"object","properties":{
+                 "workspaceId":{"type":"string"},"rootPath":{"type":"string"},"path":{"type":"string"},
+                 "action":{"type":"string","enum":["definition","references","callers","callees"]},
+                 "line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1},
+                 "additionalPaths":{"type":"array","items":{"type":"string"},"maxItems":30}},
+                 "required":["workspaceId","rootPath","path","action","line","column"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true}}
+        ]);
+        tools.as_array_mut().expect("catalog array").extend(
+            extra
+                .as_array()
+                .expect("semantic catalog array")
+                .iter()
+                .cloned(),
+        );
+    }
+    tools
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
@@ -202,6 +290,29 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
                     .map_err(|err| err.to_string())?,
             )
             .map_err(|_| "could not serialize dependency candidates".into())
+        }
+        "codelocal_rust_semantic" => {
+            let input: SemanticInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid semantic arguments")?;
+            let query = input.query()?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            reader.rust_lsp_query(&input.path, query)
+        }
+        "codelocal_rust_graph" => {
+            let input: GraphInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid graph arguments")?;
+            let query = input.query()?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            reader.rust_graph(
+                &input.root_path,
+                &input.path,
+                input.line,
+                input.column,
+                query,
+                &input.additional_paths,
+            )
         }
         "codelocal_local_info" | "codelocal_local_read" => {
             let input: ReadInput =
@@ -268,6 +379,16 @@ pub fn dispatch_with_approvals(
     approvals: &ApprovalStore,
     session: &str,
 ) -> Option<Value> {
+    dispatch_mode(request, registry, approvals, session, false)
+}
+
+fn dispatch_mode(
+    request: &Value,
+    registry: &Registry,
+    approvals: &ApprovalStore,
+    session: &str,
+    semantic: bool,
+) -> Option<Value> {
     let id = request.get("id")?.clone();
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(rpc_error(id, -32600, "invalid JSON-RPC version"));
@@ -286,7 +407,7 @@ pub fn dispatch_with_approvals(
             }),
         ),
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, json!({"tools":catalog()})),
+        "tools/list" => rpc_result(id, json!({"tools":catalog(semantic)})),
         "tools/call" => {
             let params = request.get("params").and_then(Value::as_object);
             let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
@@ -308,6 +429,7 @@ pub fn dispatch_with_approvals(
                     approvals,
                     session,
                     approval_id,
+                    semantic,
                 )),
             )
         }
@@ -322,9 +444,22 @@ fn gated_call(
     approvals: &ApprovalStore,
     session: &str,
     approval_id: Option<&str>,
+    semantic: bool,
 ) -> Result<Value, String> {
     if name == "codelocal_workspace_list" {
         return call(name, args, registry);
+    }
+    if semantic_tool(name) && !semantic {
+        return Err("semantic MCP is disabled; start local MCP with --semantic explicitly".into());
+    }
+    if name == "codelocal_rust_semantic" {
+        let input: SemanticInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid semantic arguments")?;
+        input.query()?;
+    } else if name == "codelocal_rust_graph" {
+        let input: GraphInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid graph arguments")?;
+        input.query()?;
     }
     if !matches!(
         name,
@@ -335,6 +470,8 @@ fn gated_call(
             | "codelocal_project_map"
             | "codelocal_symbol_search"
             | "codelocal_dependency_map"
+            | "codelocal_rust_semantic"
+            | "codelocal_rust_graph"
     ) {
         return Err("unknown or disabled local MCP tool".into());
     }
@@ -372,6 +509,15 @@ fn dispatch(request: &Value, registry: &Registry) -> Option<Value> {
 }
 
 pub fn serve_stdio() -> Result<(), String> {
+    serve_stdio_mode(false)
+}
+
+/// Explicit opt-in; the analyzer is trusted local host software.
+pub fn serve_stdio_semantic() -> Result<(), String> {
+    serve_stdio_mode(true)
+}
+
+fn serve_stdio_mode(semantic: bool) -> Result<(), String> {
     let registry = Registry::beta_default().map_err(|e| e.to_string())?;
     let approvals = ApprovalStore::new(registry.state_dir());
     let session = fresh_session()?;
@@ -398,7 +544,7 @@ pub fn serve_stdio() -> Result<(), String> {
                 continue;
             }
         };
-        if let Some(response) = dispatch_with_approvals(&request, &registry, &approvals, &session) {
+        if let Some(response) = dispatch_mode(&request, &registry, &approvals, &session, semantic) {
             output_line(&mut output, &response)?;
         }
     }
@@ -427,6 +573,113 @@ mod tests {
         let grant = registry.grant(project).unwrap();
         (temp, registry, grant.workspace_id)
     }
+    #[test]
+    fn semantic_mcp_is_opt_in_and_requires_exact_single_use_approval() {
+        let (_temp, registry, id) = setup();
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "b".repeat(32);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"codelocal_rust_semantic","arguments":{"workspaceId":id,"path":".env.rs","action":"symbols"}}});
+        let disabled = dispatch_mode(&request, &registry, &approvals, &session, false).unwrap();
+        assert_eq!(disabled["result"]["isError"], true);
+        assert!(approvals.list().unwrap().is_empty());
+        assert_eq!(catalog(false).as_array().unwrap().len(), 8);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 10);
+        let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(details["executionStarted"], false);
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        let mut changed = request.clone();
+        changed["params"]["approvalId"] = json!(ticket);
+        changed["params"]["arguments"]["path"] = json!("main.rs");
+        assert_eq!(
+            dispatch_mode(&changed, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+        let mut approved = request.clone();
+        approved["params"]["approvalId"] = json!(ticket);
+        let result = dispatch_mode(&approved, &registry, &approvals, &session, true).unwrap();
+        assert_eq!(result["result"]["isError"], true);
+        assert!(result.to_string().contains("sensitive path"));
+        let replay = dispatch_mode(&approved, &registry, &approvals, &session, true).unwrap();
+        assert_eq!(replay["result"]["isError"], true);
+        assert!(replay.to_string().contains("consumed"));
+        let mut graph = request;
+        graph["params"]["name"] = json!("codelocal_rust_graph");
+        graph["params"]["arguments"] = json!({"workspaceId":id,"path":"main.rs","rootPath":"main.rs","action":"callers","line":0,"column":1});
+        assert_eq!(
+            dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed rust-analyzer"]
+    fn real_rust_analyzer_semantic_mcp() {
+        let (temp, registry, id) = setup();
+        fs::write(temp.path().join("project/main.rs"), "pub fn actual() {}\n").unwrap();
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "c".repeat(32);
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"codelocal_rust_semantic","arguments":{"workspaceId":id,"path":"main.rs","action":"symbols"}}});
+        let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        request["params"]["approvalId"] = json!(ticket);
+        let result = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(result.to_string().contains("actual"));
+        assert_eq!(
+            dispatch_mode(&request, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+        fs::write(
+            temp.path().join("project/main.rs"),
+            "mod util;\nfn caller() -> i32 { util::answer() }\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("project/util.rs"),
+            "pub fn answer() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        let mut graph = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"codelocal_rust_graph","arguments":{"workspaceId":id,"rootPath":"main.rs","path":"util.rs",
+            "action":"callers","line":1,"column":9}}});
+        let pending = dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        graph["params"]["approvalId"] = json!(ticket);
+        let result = dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(result.to_string().contains("caller"));
+        graph["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("approvalId");
+        let pending = dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        graph["params"]["approvalId"] = json!(ticket);
+        assert!(registry.revoke(&id).unwrap());
+        assert_eq!(
+            dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+    }
+
     #[test]
     fn mcp_initialize_list_and_notifications_work() {
         let (_temp, r, _) = setup();

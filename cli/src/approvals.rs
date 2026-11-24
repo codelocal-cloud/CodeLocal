@@ -288,6 +288,8 @@ impl ApprovalStore {
                 | "codelocal_project_map"
                 | "codelocal_symbol_search"
                 | "codelocal_dependency_map"
+                | "codelocal_rust_semantic"
+                | "codelocal_rust_graph"
         ) {
             return Err("unknown or unapprovable MCP tool".into());
         }

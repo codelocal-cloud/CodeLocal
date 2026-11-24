@@ -41,6 +41,7 @@ Available in isolated Rust beta:
   codelocal local-search-text <id> <text> [limit]    Find fixed text in files
   codelocal local-edit <id> <file> <sha256> <old> <new> [--all]   Hash-safe local edit
   codelocal mcp                      Start local-only read/search MCP stdio server
+  codelocal mcp --semantic           Opt in to approved local Rust Analyzer queries
   codelocal approvals                List human-review requests for local MCP reads
   codelocal approvals approve <id>   Grant exactly one matching MCP read request
   codelocal approvals deny <id>      Reject a pending MCP request
@@ -347,6 +348,9 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "mcp" if args.len() == 1 => codelocal::mcp::serve_stdio(),
+        "mcp" if args.len() == 2 && args[1] == "--semantic" => {
+            codelocal::mcp::serve_stdio_semantic()
+        }
         "approvals" if args.len() == 1 => {
             let registry = Registry::beta_default().map_err(|err| err.to_string())?;
             let inbox = codelocal::approvals::ApprovalStore::new(registry.state_dir());
