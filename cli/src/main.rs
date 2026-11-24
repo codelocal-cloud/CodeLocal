@@ -34,6 +34,7 @@ Available in isolated Rust beta:
   codelocal lsp-graph <id> <root.rs> <file.rs> <line> <column> <definition|references|callers|callees> [extra.rs...]
   codelocal brain-refresh <id>      Persist a bounded local source manifest and delta
   codelocal brain-graph <id>        Inspect a fresh lexical candidate knowledge graph
+  codelocal brain-context <id> <query> [limit]  Rank live source candidates with evidence
   codelocal brain-clear             Delete the local manifest baseline
   codelocal index-cache-clear        Delete the optional local beta index cache
   codelocal local-info <id> <file>   Inspect local file metadata inside a granted workspace
@@ -207,6 +208,20 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 reader.brain_graph()?
             };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        "brain-context" if args.len() == 3 || args.len() == 4 => {
+            let registry = Registry::beta_default().map_err(|err| err.to_string())?;
+            let reader =
+                LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
+            let limit = args.get(3).map_or(Ok(8), |raw| {
+                raw.parse::<usize>().map_err(|_| "invalid context limit")
+            })?;
+            let result = reader.brain_context(&args[2], limit)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?

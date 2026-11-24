@@ -240,6 +240,102 @@ impl LocalReader {
         )
     }
 
+    /// Rank fresh source metadata; scores are lexical heuristics, not semantic relevance.
+    pub fn brain_context(&self, query: &str, limit: usize) -> Result<Value, String> {
+        if query.is_empty() || query.len() > 128 || query.chars().any(char::is_control) {
+            return Err("query must contain 1-128 printable bytes".into());
+        }
+        if !(1..=32).contains(&limit) {
+            return Err("context limit must be 1-32".into());
+        }
+        let terms: BTreeSet<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if terms.is_empty() || terms.len() > 8 {
+            return Err("query must contain 1-8 terms".into());
+        }
+        let mut ranked: Vec<(u32, String, Value)> = Vec::new();
+        let (manifest, stats) = scan(self, |index| {
+            let path = index.path.to_lowercase();
+            let mut score = 0;
+            let mut evidence = Vec::new();
+            let mut evidence_truncated = false;
+            for term in &terms {
+                let path_score = if path == *term {
+                    80
+                } else if path.contains(term) {
+                    35
+                } else {
+                    0
+                };
+                let mut best = path_score;
+                for symbol in &index.symbols {
+                    let name = symbol.name.to_lowercase();
+                    let weight = if name == *term {
+                        100
+                    } else if name.contains(term) {
+                        50
+                    } else {
+                        0
+                    };
+                    if weight == 0 {
+                        continue;
+                    }
+                    best = best.max(weight);
+                    if evidence.len() < 8 {
+                        evidence.push(json!({"kind":"declaration_candidate","name":symbol.name,
+                            "line":symbol.line,"symbolKind":symbol.kind,"term":term}));
+                    } else {
+                        evidence_truncated = true;
+                    }
+                }
+                for import in &index.imports {
+                    if import.reference.to_lowercase().contains(term) {
+                        best = best.max(20);
+                        if evidence.len() < 8 {
+                            evidence.push(
+                                json!({"kind":"import_candidate","reference":import.reference,
+                                "line":import.line,"term":term}),
+                            );
+                        } else {
+                            evidence_truncated = true;
+                        }
+                    }
+                }
+                score += best;
+            }
+            if score > 0 {
+                ranked.push((
+                    score,
+                    index.path.clone(),
+                    json!({"path":index.path,"language":index.language,
+                    "score":score,"evidence":evidence,"evidenceTruncated":evidence_truncated}),
+                ));
+            }
+        })?;
+        if !current_grant(self) {
+            return Err("workspace grant changed during scan".into());
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let matching_files = ranked.len();
+        let sources: BTreeMap<&str, &str> = manifest
+            .sources
+            .iter()
+            .map(|s| (s.path.as_str(), s.content_hash.as_str()))
+            .collect();
+        let results: Vec<Value> = ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, path, mut value)| {
+                value["contentHash"] = json!(sources.get(path.as_str()));
+                value
+            })
+            .collect();
+        Ok(
+            json!({"workspaceId":self.workspace_id,"fingerprint":manifest.fingerprint,
+            "analysis":"ranked_lexical_candidates","complete":false,"matchingFiles":matching_files,
+            "truncated":stats.truncated || matching_files>limit,"scan":stats,"results":results}),
+        )
+    }
+
     /// Live lexical graph of currently visible source files and declaration/import candidates.
     pub fn brain_graph(&self) -> Result<Value, String> {
         let mut symbol_nodes = Vec::new();
@@ -368,6 +464,38 @@ mod tests {
         assert!(clear_manifest(registry.state_dir()).unwrap());
         assert!(registry.revoke(&grant.workspace_id).unwrap());
         assert!(LocalReader::from_registry(&registry, &grant.workspace_id).is_err());
+    }
+
+    #[test]
+    fn context_ranks_exact_symbols_and_revalidates_visibility() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.rs"), "pub fn connect() {} // PRIVATE_BODY").unwrap();
+        fs::write(root.join("connect_helper.rs"), "fn helper() {}").unwrap();
+        fs::write(root.join(".env.rs"), "fn connect() {}").unwrap();
+        let registry = Registry::new(temp.path().join("state"));
+        let grant = registry.grant(&root).unwrap();
+        let reader = LocalReader::from_registry(&registry, &grant.workspace_id).unwrap();
+        let result = reader.brain_context("connect", 1).unwrap();
+        assert_eq!(result["results"][0]["path"], "a.rs");
+        assert_eq!(result["results"][0]["evidence"][0]["line"], 1);
+        assert_eq!(
+            result["results"][0]["contentHash"].as_str().unwrap().len(),
+            64
+        );
+        assert_eq!(result["matchingFiles"], 2);
+        assert_eq!(result["truncated"], true);
+        assert!(!result.to_string().contains("PRIVATE_BODY"));
+        fs::write(root.join(".gitignore"), "a.rs\n").unwrap();
+        let fresh = reader.brain_context("connect", 8).unwrap();
+        assert_eq!(fresh["results"][0]["path"], "connect_helper.rs");
+        assert_eq!(fresh["matchingFiles"], 1);
+        assert_ne!(fresh["fingerprint"], result["fingerprint"]);
+        assert!(reader.brain_context("", 8).is_err());
+        assert!(reader.brain_context("connect", 33).is_err());
+        assert!(registry.revoke(&grant.workspace_id).unwrap());
+        assert!(reader.brain_context("connect", 8).is_err());
     }
 
     #[test]

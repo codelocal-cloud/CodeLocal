@@ -115,7 +115,10 @@ impl GraphInput {
 }
 
 fn semantic_tool(name: &str) -> bool {
-    matches!(name, "codelocal_rust_semantic" | "codelocal_rust_graph")
+    matches!(
+        name,
+        "codelocal_rust_semantic" | "codelocal_rust_graph" | "codelocal_brain_context"
+    )
 }
 
 fn catalog(semantic: bool) -> Value {
@@ -205,6 +208,13 @@ fn catalog(semantic: bool) -> Value {
     ]);
     if semantic {
         let extra = json!([
+            {"name":"codelocal_brain_context",
+             "description":"Rank fresh, granted workspace source candidates by lexical evidence. Exact human approval required; no source bodies or semantic relevance claim.",
+             "inputSchema":{"type":"object","properties":{
+                 "workspaceId":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":128},
+                 "maxResults":{"type":"integer","minimum":1,"maximum":32}},
+                 "required":["workspaceId","query"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true}},
             {"name":"codelocal_rust_semantic",
              "description":"Opt-in local Rust Analyzer snapshot: symbols, diagnostics, same-file definition, references and hover. Requires exact human approval; not a complete compiler check.",
              "inputSchema":{"type":"object","properties":{
@@ -290,6 +300,13 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
                     .map_err(|err| err.to_string())?,
             )
             .map_err(|_| "could not serialize dependency candidates".into())
+        }
+        "codelocal_brain_context" => {
+            let input: SymbolInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid brain context arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            reader.brain_context(&input.query, input.max_results.unwrap_or(8))
         }
         "codelocal_rust_semantic" => {
             let input: SemanticInput =
@@ -452,7 +469,24 @@ fn gated_call(
     if semantic_tool(name) && !semantic {
         return Err("semantic MCP is disabled; start local MCP with --semantic explicitly".into());
     }
-    if name == "codelocal_rust_semantic" {
+    if name == "codelocal_brain_context" {
+        let input: SymbolInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid brain context arguments")?;
+        let terms: std::collections::BTreeSet<String> = input
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        if input.query.is_empty()
+            || input.query.len() > 128
+            || input.query.chars().any(char::is_control)
+            || terms.is_empty()
+            || terms.len() > 8
+            || !(1..=32).contains(&input.max_results.unwrap_or(8))
+        {
+            return Err("invalid brain context query or limit".into());
+        }
+    } else if name == "codelocal_rust_semantic" {
         let input: SemanticInput =
             serde_json::from_value(args.clone()).map_err(|_| "invalid semantic arguments")?;
         input.query()?;
@@ -472,6 +506,7 @@ fn gated_call(
             | "codelocal_dependency_map"
             | "codelocal_rust_semantic"
             | "codelocal_rust_graph"
+            | "codelocal_brain_context"
     ) {
         return Err("unknown or disabled local MCP tool".into());
     }
@@ -584,7 +619,7 @@ mod tests {
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
         assert_eq!(catalog(false).as_array().unwrap().len(), 8);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 10);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 11);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -612,6 +647,47 @@ mod tests {
         graph["params"]["arguments"] = json!({"workspaceId":id,"path":"main.rs","rootPath":"main.rs","action":"callers","line":0,"column":1});
         assert_eq!(
             dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+    }
+
+    #[test]
+    fn brain_context_mcp_requires_opt_in_and_exact_approval() {
+        let (temp, registry, id) = setup();
+        fs::write(
+            temp.path().join("project/main.rs"),
+            "pub fn actual() {} // private body\n",
+        )
+        .unwrap();
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "d".repeat(32);
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"codelocal_brain_context","arguments":{"workspaceId":id,"query":"actual","maxResults":1}}});
+        assert_eq!(
+            dispatch_mode(&request, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+        assert!(approvals.list().unwrap().is_empty());
+        let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(details["executionStarted"], false);
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        request["params"]["approvalId"] = json!(ticket);
+        let mut changed = request.clone();
+        changed["params"]["arguments"]["query"] = json!("different");
+        assert_eq!(
+            dispatch_mode(&changed, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+        let result = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(result.to_string().contains("actual"));
+        assert!(!result.to_string().contains("private body"));
+        assert_eq!(
+            dispatch_mode(&request, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
             true
         );
     }

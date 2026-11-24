@@ -1,0 +1,7 @@
+# Phase 23B — Fresh ranked Project Brain context
+
+`codelocal brain-context <workspace-id> <query> [limit]` ranks currently visible source metadata. Queries are 1–128 bytes, 1–8 distinct case-insensitive terms, and 1–32 results (default 8). Per term, the highest matching weight is used: exact symbol 100, exact path 80, symbol substring 50, path substring 35, import substring 20. Results are sorted by total score and then path. At most eight declaration/import evidence records per file, with line numbers, relative paths and current content SHA-256. No raw source bodies, embeddings, semantic relevance or completeness claims. All reads respect the bounded source scan, current workspace grants, sensitive paths and ignore rules. Query text is not persisted by the Brain index; MCP requests remain subject to the existing approval inbox policy.
+
+The optional `codelocal mcp --semantic` catalog now includes `codelocal_brain_context`. It requires exact single-use approval and validates arguments before requesting permission. Default catalog remains eight tools; opt-in catalog is eleven. No remote access is added. Tests verify ranking, freshness, ignored and sensitive path filtering, revoked grants, bounded output, opt-in behavior, exact approval and replay rejection.
+
+This is lexical candidate retrieval, not full Project Brain parity. Verified Experience promotion, durable human-reviewed memory, branch/repository scopes, cloud synchronization and dashboard integration remain pending.
