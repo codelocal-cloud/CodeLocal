@@ -3,6 +3,7 @@
 //! All access requires a local workspace grant and is read-only.
 mod edit;
 mod index;
+mod lsp;
 mod search;
 pub use edit::EditResult;
 pub use index::{DependencyMap, SourceIndex, SymbolSearch};

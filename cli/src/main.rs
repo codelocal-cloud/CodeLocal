@@ -26,6 +26,8 @@ Available in isolated Rust beta:
   codelocal source-index <id> <file>  List lexical symbols and import candidates
   codelocal symbol-search <id> <name> [limit]  Find exact declaration candidates
   codelocal dependency-map <id> [limit]        Map bounded import candidates
+  codelocal lsp-symbols <id> <file>           Rust Analyzer document symbols (local)
+  codelocal lsp-definition <id> <file> <line> <column>   Same-file Rust definition (UTF-16)
   codelocal index-cache-clear        Delete the optional local beta index cache
   codelocal local-info <id> <file>   Inspect local file metadata inside a granted workspace
   codelocal local-read <id> <file>   Read bounded local text (no network)
@@ -135,6 +137,28 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?
+            );
+            Ok(())
+        }
+        "lsp-symbols" | "lsp-definition"
+            if (command == "lsp-symbols" && args.len() == 3)
+                || (command == "lsp-definition" && args.len() == 5) =>
+        {
+            let registry = Registry::beta_default().map_err(|err| err.to_string())?;
+            let reader =
+                LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
+            let point = if command == "lsp-definition" {
+                Some((
+                    args[3].parse::<u64>().map_err(|_| "invalid line")?,
+                    args[4].parse::<u64>().map_err(|_| "invalid column")?,
+                ))
+            } else {
+                None
+            };
+            let result = reader.rust_lsp(&args[2], point)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
             );
             Ok(())
         }
