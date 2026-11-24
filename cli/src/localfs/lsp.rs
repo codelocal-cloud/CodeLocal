@@ -13,6 +13,32 @@ use std::{
 const SOURCE_CAP: u64 = 256 * 1024;
 const MESSAGE_CAP: usize = 2 * 1024 * 1024;
 const RESULT_CAP: usize = 200;
+const HOVER_CAP: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+pub enum RustLspQuery {
+    Symbols,
+    Definition(u64, u64),
+    References(u64, u64),
+    Hover(u64, u64),
+}
+
+impl RustLspQuery {
+    fn point(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Symbols => None,
+            Self::Definition(l, c) | Self::References(l, c) | Self::Hover(l, c) => Some((l, c)),
+        }
+    }
+    fn method(self) -> &'static str {
+        match self {
+            Self::Symbols => "textDocument/documentSymbol",
+            Self::Definition(..) => "textDocument/definition",
+            Self::References(..) => "textDocument/references",
+            Self::Hover(..) => "textDocument/hover",
+        }
+    }
+}
 
 fn send(writer: &mut impl Write, value: &Value) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|_| "LSP encode failed")?;
@@ -221,6 +247,54 @@ fn definitions(result: &Value, document: &str, text: &str) -> (Vec<Value>, bool)
     (matches, truncated)
 }
 
+// Hover is local-only text, never interpreted as HTML or executable instructions.
+// Strip control characters (except line breaks/tabs), and bound UTF-8 output.
+fn hover_result(result: &Value, text: &str) -> (Vec<Value>, bool) {
+    if result.is_null() {
+        return (Vec::new(), false);
+    }
+    let contents = &result["contents"];
+    let items = contents
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(contents));
+    let mut body = String::new();
+    let mut truncated = false;
+    for item in items {
+        let Some(value) = item.as_str().or_else(|| item["value"].as_str()) else {
+            continue;
+        };
+        for ch in value.chars().chain(std::iter::once('\n')) {
+            if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                continue;
+            }
+            if body.len() + ch.len_utf8() > HOVER_CAP {
+                truncated = true;
+                break;
+            }
+            body.push(ch);
+        }
+        if truncated {
+            break;
+        }
+    }
+    if body.trim().is_empty() {
+        return (Vec::new(), truncated);
+    }
+    let range = if result.get("range").is_some() {
+        let Some(range) = safe_range(&result["range"], text) else {
+            return (Vec::new(), truncated);
+        };
+        range
+    } else {
+        Value::Null
+    };
+    (
+        vec![json!({"text":body.trim_end(),"range":range,"format":"plain_text"})],
+        truncated,
+    )
+}
+
 fn exchange(
     mut input: impl Write,
     mut output: impl BufRead,
@@ -228,8 +302,9 @@ fn exchange(
     document: String,
     project: String,
     text: String,
-    point: Option<(u64, u64)>,
+    selection: (RustLspQuery, Option<(u64, u64)>),
 ) -> Result<Value, String> {
+    let (query, point) = selection;
     let init = request(
         &mut input,
         &mut output,
@@ -237,7 +312,7 @@ fn exchange(
         "initialize",
         json!({
             "processId":null,"rootUri":root,"workspaceFolders":[{"uri":root,"name":"isolated"}],
-            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}},
+            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["plaintext"]}}},
             "initializationOptions":{"linkedProjects":[project],"cargo":{"buildScripts":{"enable":false},"autoreload":false,"sysroot":null},
                 "procMacro":{"enable":false},"checkOnSave":false,"diagnostics":{"enable":false}}
         }),
@@ -256,17 +331,14 @@ fn exchange(
         &mut input,
         &json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":document,"languageId":"rust","version":1,"text":text}}}),
     )?;
-    let (method, params) = if let Some((line, column)) = point {
-        (
-            "textDocument/definition",
-            json!({"textDocument":{"uri":document},"position":{"line":line,"character":column}}),
-        )
-    } else {
-        (
-            "textDocument/documentSymbol",
-            json!({"textDocument":{"uri":document}}),
-        )
-    };
+    let method = query.method();
+    let mut params = json!({"textDocument":{"uri":document}});
+    if let Some((line, column)) = point {
+        params["position"] = json!({"line":line,"character":column});
+    }
+    if matches!(query, RustLspQuery::References(..)) {
+        params["context"] = json!({"includeDeclaration":true});
+    }
     // Rust Analyzer loads the synthetic project asynchronously. Retry only
     // transient cancellations or an empty definition during bounded startup.
     let mut result = Value::Null;
@@ -293,7 +365,9 @@ fn exchange(
             Err(error) => return Err(error),
         }
     }
-    let (matches, truncated) = if point.is_some() {
+    let (matches, truncated) = if matches!(query, RustLspQuery::Hover(..)) {
+        hover_result(&result, &text)
+    } else if point.is_some() {
         definitions(&result, &document, &text)
     } else {
         let mut symbols = Vec::new();
@@ -316,6 +390,15 @@ fn exchange(
 
 impl LocalReader {
     pub fn rust_lsp(&self, path: &str, point: Option<(u64, u64)>) -> Result<Value, String> {
+        self.rust_lsp_query(
+            path,
+            point.map_or(RustLspQuery::Symbols, |(l, c)| {
+                RustLspQuery::Definition(l, c)
+            }),
+        )
+    }
+
+    pub fn rust_lsp_query(&self, path: &str, query: RustLspQuery) -> Result<Value, String> {
         let segments = validated_segments(path).map_err(|e| e.to_string())?;
         let relative = segments.join("/");
         if !relative.ends_with(".rs") {
@@ -333,7 +416,8 @@ impl LocalReader {
         if text.contains('\0') {
             return Err("binary source is unsupported".into());
         }
-        let point = point
+        let point = query
+            .point()
             .map(|(line, col)| {
                 let line = line.checked_sub(1).ok_or("line must be at least one")?;
                 let col = col.checked_sub(1).ok_or("column must be at least one")?;
@@ -375,7 +459,13 @@ impl LocalReader {
             .name("rust-lsp".into())
             .spawn(move || {
                 let _ = tx.send(exchange(
-                    input, output, root_uri, document, project, text, point,
+                    input,
+                    output,
+                    root_uri,
+                    document,
+                    project,
+                    text,
+                    (query, point),
                 ));
             });
         let result = match worker {
@@ -429,8 +519,46 @@ mod tests {
                 .any(|v| v["start"]["line"] == 1),
             "{definition}"
         );
+        let references = reader
+            .rust_lsp_query("main.rs", RustLspQuery::References(2, 22))
+            .unwrap();
+        let locations = references["matches"].as_array().unwrap();
+        assert!(
+            locations.iter().any(|v| v["start"]["line"] == 1),
+            "{references}"
+        );
+        assert!(
+            locations.iter().any(|v| v["start"]["line"] == 2),
+            "{references}"
+        );
+        let hover = reader
+            .rust_lsp_query("main.rs", RustLspQuery::Hover(2, 22))
+            .unwrap();
+        assert!(
+            hover["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("answer") && text.contains("i32"))),
+            "{hover}"
+        );
         assert!(reader.rust_lsp("../outside.rs", None).is_err());
         assert!(reader.rust_lsp("main.rs", Some((99, 1))).is_err());
+    }
+
+    #[test]
+    fn hover_text_is_bounded_and_range_checked() {
+        let value = json!({"contents":{"kind":"plaintext","value":format!("x\u{001b}{}", "😀".repeat(3000))}});
+        let (matches, truncated) = hover_result(&value, "x");
+        assert!(truncated);
+        let body = matches[0]["text"].as_str().unwrap();
+        assert!(body.len() <= HOVER_CAP);
+        assert!(!body.contains('\u{001b}'));
+        let invalid = json!({"contents":"example","range":{"start":{"line":1,"character":0},"end":{"line":1,"character":1}}});
+        assert!(hover_result(&invalid, "x").0.is_empty());
+        assert!(hover_result(&Value::Null, "x").0.is_empty());
     }
 
     #[test]

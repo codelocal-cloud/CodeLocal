@@ -28,6 +28,8 @@ Available in isolated Rust beta:
   codelocal dependency-map <id> [limit]        Map bounded import candidates
   codelocal lsp-symbols <id> <file>           Rust Analyzer document symbols (local)
   codelocal lsp-definition <id> <file> <line> <column>   Same-file Rust definition (UTF-16)
+  codelocal lsp-references <id> <file> <line> <column>  Same-file Rust references (UTF-16)
+  codelocal lsp-hover <id> <file> <line> <column>       Rust Analyzer hover text (local)
   codelocal index-cache-clear        Delete the optional local beta index cache
   codelocal local-info <id> <file>   Inspect local file metadata inside a granted workspace
   codelocal local-read <id> <file>   Read bounded local text (no network)
@@ -140,22 +142,27 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "lsp-symbols" | "lsp-definition"
+        "lsp-symbols" | "lsp-definition" | "lsp-references" | "lsp-hover"
             if (command == "lsp-symbols" && args.len() == 3)
-                || (command == "lsp-definition" && args.len() == 5) =>
+                || (command != "lsp-symbols" && args.len() == 5) =>
         {
+            use codelocal::localfs::RustLspQuery;
             let registry = Registry::beta_default().map_err(|err| err.to_string())?;
             let reader =
                 LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
-            let point = if command == "lsp-definition" {
-                Some((
-                    args[3].parse::<u64>().map_err(|_| "invalid line")?,
-                    args[4].parse::<u64>().map_err(|_| "invalid column")?,
-                ))
+            let query = if command == "lsp-symbols" {
+                RustLspQuery::Symbols
             } else {
-                None
+                let line = args[3].parse::<u64>().map_err(|_| "invalid line")?;
+                let column = args[4].parse::<u64>().map_err(|_| "invalid column")?;
+                match command {
+                    "lsp-definition" => RustLspQuery::Definition(line, column),
+                    "lsp-references" => RustLspQuery::References(line, column),
+                    "lsp-hover" => RustLspQuery::Hover(line, column),
+                    _ => unreachable!(),
+                }
             };
-            let result = reader.rust_lsp(&args[2], point)?;
+            let result = reader.rust_lsp_query(&args[2], query)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
