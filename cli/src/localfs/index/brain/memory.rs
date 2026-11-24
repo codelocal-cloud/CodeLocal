@@ -31,6 +31,10 @@ struct Memory {
     scope: String,
     evidence: Evidence,
     recorded_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_at_ms: Option<u64>,
+    #[serde(default)]
+    learned: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +110,9 @@ fn valid_state(state: &State) -> bool {
             digest(&m.scope)
                 && valid_evidence(&m.evidence)
                 && m.id == memory_id(&m.scope, &m.evidence)
+                && m.verified_at_ms
+                    .is_none_or(|t| t >= m.recorded_at_ms && m.evidence.path.ends_with(".rs"))
+                && (!m.learned || m.verified_at_ms.is_some())
                 && ids.insert(&m.id)
         })
 }
@@ -263,9 +270,44 @@ fn fresh_evidence(
     Ok(evidence)
 }
 
+fn verify_symbol(reader: &LocalReader, e: &Evidence) -> Result<(), String> {
+    if !e.path.ends_with(".rs") {
+        return Err("semantic verification currently supports Rust only".into());
+    }
+    let paths = BTreeSet::from([e.path.clone()]);
+    let before = fresh_evidence(reader, &paths)?;
+    if !current_grant(reader) || !before.get(&e.path).is_some_and(|v| v.contains(e)) {
+        return Err("evidence changed or unavailable before verification".into());
+    }
+    let report = reader.rust_lsp_query(&e.path, crate::localfs::RustLspQuery::Symbols)?;
+    if report["contentHash"].as_str() != Some(e.content_hash.as_str()) {
+        return Err("source changed during semantic verification".into());
+    }
+    let matches = report["matches"]
+        .as_array()
+        .ok_or("invalid symbol report")?;
+    if !matches.iter().any(|m| {
+        m["name"] == e.symbol && m["range"]["start"]["line"].as_u64() == Some(e.line as u64)
+    }) {
+        return Err("Rust Analyzer did not confirm expected declaration".into());
+    }
+    let fresh = fresh_evidence(reader, &paths)?;
+    if !fresh.get(&e.path).is_some_and(|v| v.contains(e)) {
+        return Err("evidence changed or unavailable after verification".into());
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn public(m: &Memory) -> Value {
     json!({"id":m.id,"kind":"source_observation","trust":"revalidated_lexical_evidence",
-        "recordedAtMs":m.recorded_at_ms,"evidence":m.evidence})
+        "recordedAtMs":m.recorded_at_ms,"evidence":m.evidence,"semanticVerification":m.verified_at_ms.map(|t|json!({"check":"rust_analyzer_declaration","verifiedAtMs":t,"scope":"isolated_single_document","taskVerified":false})), "learned":m.learned})
 }
 
 impl LocalReader {
@@ -306,6 +348,8 @@ impl LocalReader {
                 scope: scope.into(),
                 evidence: e.clone(),
                 recorded_at_ms,
+                verified_at_ms: None,
+                learned: false,
             };
             let result = public(&m);
             state.records.push(m);
@@ -313,13 +357,79 @@ impl LocalReader {
         })
     }
 
+    /// Run an actual bounded semantic check; never accept caller-supplied pass flags.
+    pub fn brain_verify(&self, id: &str) -> Result<Value, String> {
+        if !digest(id) {
+            return Err("invalid memory ID".into());
+        }
+        transaction(self, true, |state, scope| {
+            let m = state
+                .records
+                .iter_mut()
+                .find(|m| m.scope == scope && m.id == id)
+                .ok_or("memory not found")?;
+            verify_symbol(self, &m.evidence)?;
+            m.verified_at_ms = Some(now_ms().max(m.recorded_at_ms));
+            Ok(public(m))
+        })
+    }
+
+    /// Explicitly save a narrow replayable check, not arbitrary commands or model instructions.
+    pub fn brain_learn(&self, id: &str) -> Result<Value, String> {
+        if !digest(id) {
+            return Err("invalid memory ID".into());
+        }
+        transaction(self, true, |state, scope| {
+            let m = state
+                .records
+                .iter_mut()
+                .find(|m| m.scope == scope && m.id == id)
+                .ok_or("memory not found")?;
+            if m.verified_at_ms.is_none() {
+                return Err("run brain-verify before learning a check".into());
+            }
+            verify_symbol(self, &m.evidence)?;
+            m.verified_at_ms = Some(now_ms().max(m.recorded_at_ms));
+            m.learned = true;
+            Ok(public(m))
+        })
+    }
+
+    pub fn brain_replay(&self, id: &str) -> Result<Value, String> {
+        if !digest(id) {
+            return Err("invalid memory ID".into());
+        }
+        transaction(self, true, |state, scope| {
+            let m = state
+                .records
+                .iter_mut()
+                .find(|m| m.scope == scope && m.id == id && m.learned)
+                .ok_or("learned check not found")?;
+            verify_symbol(self, &m.evidence)?;
+            m.verified_at_ms = Some(now_ms().max(m.recorded_at_ms));
+            Ok(public(m))
+        })
+    }
+
     /// Only return records that are still visible and exactly match fresh bytes.
     pub fn brain_memories(&self, limit: usize) -> Result<Value, String> {
+        self.brain_memory_selection(limit, false)
+    }
+
+    pub fn brain_skills(&self, limit: usize) -> Result<Value, String> {
+        self.brain_memory_selection(limit, true)
+    }
+
+    fn brain_memory_selection(&self, limit: usize, learned_only: bool) -> Result<Value, String> {
         if !(1..=32).contains(&limit) {
             return Err("memory result limit must be 1-32".into());
         }
         transaction(self, false, |state, scope| {
-            let records: Vec<_> = state.records.iter().filter(|m| m.scope == scope).collect();
+            let records: Vec<_> = state
+                .records
+                .iter()
+                .filter(|m| m.scope == scope && (!learned_only || m.learned))
+                .collect();
             let paths = records.iter().map(|m| m.evidence.path.clone()).collect();
             let evidence = if records.is_empty() {
                 BTreeMap::new()
@@ -341,9 +451,11 @@ impl LocalReader {
                     .then_with(|| a.id.cmp(&b.id))
             });
             let count = live.len();
+            let verified = live.iter().filter(|m| m.verified_at_ms.is_some()).count();
+            let learned = live.iter().filter(|m| m.learned).count();
             Ok(
                 json!({"workspaceId":self.workspace_id,"records":live.into_iter().take(limit).map(public).collect::<Vec<_>>(),
-                "revalidatedCount":count,"unavailableCount":records.len()-count,"truncated":count>limit,
+                "revalidatedCount":count,"semanticCheckCount":verified,"learnedCheckCount":learned,"unavailableCount":records.len()-count,"truncated":count>limit,
                 "complete":false,"analysis":"bounded_revalidated_source_observations"}),
             )
         })
@@ -441,6 +553,33 @@ mod tests {
         assert_eq!(other.brain_memories(8).unwrap()["revalidatedCount"], 1);
         assert!(clear_memories(reg.state_dir()).unwrap());
         assert_eq!(other.brain_memories(8).unwrap()["revalidatedCount"], 0);
+    }
+
+    #[test]
+    #[ignore = "requires locally installed rust-analyzer"]
+    fn real_rust_analyzer_verified_replayable_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("main.rs"), "pub fn actual() {}\n").unwrap();
+        let reg = Registry::new(temp.path().join("state"));
+        let grant = reg.grant(&root).unwrap();
+        let reader = LocalReader::from_registry(&reg, &grant.workspace_id).unwrap();
+        let memory = reader.brain_remember("main.rs", "actual", 1).unwrap();
+        let id = memory["id"].as_str().unwrap();
+        assert!(reader.brain_learn(id).is_err());
+        assert!(reader.brain_replay(id).is_err());
+        let checked = reader.brain_verify(id).unwrap();
+        assert_eq!(checked["semanticVerification"]["taskVerified"], false);
+        assert_eq!(
+            checked["semanticVerification"]["check"],
+            "rust_analyzer_declaration"
+        );
+        assert_eq!(reader.brain_learn(id).unwrap()["learned"], true);
+        assert_eq!(reader.brain_replay(id).unwrap()["learned"], true);
+        fs::write(root.join("main.rs"), "pub fn changed() {}\n").unwrap();
+        assert!(reader.brain_replay(id).is_err());
+        assert_eq!(reader.brain_memories(8).unwrap()["records"], json!([]));
     }
 
     #[test]

@@ -37,6 +37,10 @@ Available in isolated Rust beta:
   codelocal brain-context <id> <query> [limit]  Rank live source candidates with evidence
   codelocal brain-remember <id> <file> <symbol> <line>  Record a verified lexical observation
   codelocal brain-memories <id> [limit]  List revalidated source observations
+  codelocal brain-verify <id> <memory-id>  Run actual Rust Analyzer declaration check
+  codelocal brain-learn <id> <memory-id>   Save an explicitly verified replayable check
+  codelocal brain-replay <id> <memory-id>  Re-run the learned declaration check
+  codelocal brain-skills <id> [limit]     List live learned declaration checks
   codelocal brain-forget <id> <memory-id>  Forget one observation in the granted workspace
   codelocal brain-memory-clear-all  Explicitly purge all beta source observations
   codelocal brain-clear             Delete the local manifest baseline
@@ -246,14 +250,33 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "brain-memories" if args.len() == 2 || args.len() == 3 => {
+        "brain-memories" | "brain-skills" if args.len() == 2 || args.len() == 3 => {
             let registry = Registry::beta_default().map_err(|e| e.to_string())?;
             let reader =
                 LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
             let limit = args.get(2).map_or(Ok(8), |v| {
                 v.parse::<usize>().map_err(|_| "invalid memory limit")
             })?;
-            let result = reader.brain_memories(limit)?;
+            let result = if command == "brain-skills" {
+                reader.brain_skills(limit)?
+            } else {
+                reader.brain_memories(limit)?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "brain-verify" | "brain-learn" | "brain-replay" if args.len() == 3 => {
+            let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+            let reader =
+                LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
+            let result = match command {
+                "brain-verify" => reader.brain_verify(&args[2])?,
+                "brain-learn" => reader.brain_learn(&args[2])?,
+                _ => reader.brain_replay(&args[2])?,
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?

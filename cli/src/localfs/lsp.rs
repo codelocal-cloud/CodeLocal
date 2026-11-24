@@ -497,6 +497,8 @@ impl LocalReader {
             return Err("LSP source is not a regular file".into());
         }
         let bytes = bounded_bytes(file, meta.len(), SOURCE_CAP).map_err(|e| e.to_string())?;
+        use sha2::{Digest, Sha256};
+        let source_hash = hex::encode(Sha256::digest(&bytes));
         let text = String::from_utf8(bytes).map_err(|_| "LSP source must be UTF-8")?;
         if text.contains('\0') {
             return Err("binary source is unsupported".into());
@@ -575,6 +577,7 @@ impl LocalReader {
         let _ = child.wait();
         let mut result = result?;
         result["path"] = json!(relative);
+        result["contentHash"] = json!(source_hash);
         Ok(result)
     }
 }
