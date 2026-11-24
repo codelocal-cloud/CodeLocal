@@ -12,6 +12,9 @@ use std::{
     path::Path,
 };
 
+mod memory;
+pub use memory::clear_memories;
+
 const FILE: &str = "brain-manifest-v1.json";
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const GRAPH_NODES: usize = 1024;
@@ -163,7 +166,7 @@ fn scan(
 ) -> Result<(Manifest, ScanStats), String> {
     let mut sources = Vec::new();
     let stats = reader
-        .scan_sources_with_fingerprint(true, |index, hash, size| {
+        .scan_sources_with_fingerprint(true, true, |index, hash, size| {
             sources.push(Source {
                 path: index.path.clone(),
                 language: index.language.into(),

@@ -117,7 +117,10 @@ impl GraphInput {
 fn semantic_tool(name: &str) -> bool {
     matches!(
         name,
-        "codelocal_rust_semantic" | "codelocal_rust_graph" | "codelocal_brain_context"
+        "codelocal_rust_semantic"
+            | "codelocal_rust_graph"
+            | "codelocal_brain_context"
+            | "codelocal_brain_memories"
     )
 }
 
@@ -208,6 +211,12 @@ fn catalog(semantic: bool) -> Value {
     ]);
     if semantic {
         let extra = json!([
+            {"name":"codelocal_brain_memories",
+             "description":"Read manually recorded source observations after fresh hash and lexical evidence validation. Exact human approval required; no memory writes.",
+             "inputSchema":{"type":"object","properties":{
+                 "workspaceId":{"type":"string"},"maxResults":{"type":"integer","minimum":1,"maximum":32}},
+                 "required":["workspaceId"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true}},
             {"name":"codelocal_brain_context",
              "description":"Rank fresh, granted workspace source candidates by lexical evidence. Exact human approval required; no source bodies or semantic relevance claim.",
              "inputSchema":{"type":"object","properties":{
@@ -300,6 +309,13 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
                     .map_err(|err| err.to_string())?,
             )
             .map_err(|_| "could not serialize dependency candidates".into())
+        }
+        "codelocal_brain_memories" => {
+            let input: DependencyInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid brain memory arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            reader.brain_memories(input.max_results.unwrap_or(8))
         }
         "codelocal_brain_context" => {
             let input: SymbolInput =
@@ -469,7 +485,13 @@ fn gated_call(
     if semantic_tool(name) && !semantic {
         return Err("semantic MCP is disabled; start local MCP with --semantic explicitly".into());
     }
-    if name == "codelocal_brain_context" {
+    if name == "codelocal_brain_memories" {
+        let input: DependencyInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid brain memory arguments")?;
+        if !(1..=32).contains(&input.max_results.unwrap_or(8)) {
+            return Err("invalid brain memory limit".into());
+        }
+    } else if name == "codelocal_brain_context" {
         let input: SymbolInput =
             serde_json::from_value(args.clone()).map_err(|_| "invalid brain context arguments")?;
         let terms: std::collections::BTreeSet<String> = input
@@ -507,6 +529,7 @@ fn gated_call(
             | "codelocal_rust_semantic"
             | "codelocal_rust_graph"
             | "codelocal_brain_context"
+            | "codelocal_brain_memories"
     ) {
         return Err("unknown or disabled local MCP tool".into());
     }
@@ -619,7 +642,7 @@ mod tests {
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
         assert_eq!(catalog(false).as_array().unwrap().len(), 8);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 11);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 12);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -649,6 +672,61 @@ mod tests {
             dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
             true
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn brain_memories_mcp_requires_approval_and_returns_only_live_observations() {
+        let (temp, registry, id) = setup();
+        let path = temp.path().join("project/main.rs");
+        fs::write(&path, "pub fn actual() {} // private body\n").unwrap();
+        let reader = LocalReader::from_registry(&registry, &id).unwrap();
+        reader.brain_remember("main.rs", "actual", 1).unwrap();
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "e".repeat(32);
+        let mut req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"codelocal_brain_memories","arguments":{"workspaceId":id,"maxResults":8}}});
+        assert_eq!(
+            dispatch_mode(&req, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+        assert!(approvals.list().unwrap().is_empty());
+        let pending = dispatch_mode(&req, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(details["executionStarted"], false);
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        req["params"]["approvalId"] = json!(ticket);
+        let mut changed = req.clone();
+        changed["params"]["arguments"]["maxResults"] = json!(7);
+        assert_eq!(
+            dispatch_mode(&changed, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+        let result = dispatch_mode(&req, &registry, &approvals, &session, true).unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(result.to_string().contains("actual"));
+        assert!(!result.to_string().contains("private body"));
+        assert_eq!(
+            dispatch_mode(&req, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
+            true
+        );
+        req["params"].as_object_mut().unwrap().remove("approvalId");
+        let pending = dispatch_mode(&req, &registry, &approvals, &session, true).unwrap();
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        fs::write(&path, "pub fn actual() {} // edited\n").unwrap();
+        req["params"]["approvalId"] = json!(ticket);
+        let result = dispatch_mode(&req, &registry, &approvals, &session, true).unwrap();
+        let data: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["records"], json!([]));
+        assert_eq!(data["unavailableCount"], 1);
     }
 
     #[test]

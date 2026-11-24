@@ -291,6 +291,7 @@ impl ApprovalStore {
                 | "codelocal_rust_semantic"
                 | "codelocal_rust_graph"
                 | "codelocal_brain_context"
+                | "codelocal_brain_memories"
         ) {
             return Err("unknown or unapprovable MCP tool".into());
         }

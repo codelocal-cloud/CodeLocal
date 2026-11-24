@@ -397,16 +397,21 @@ fn relative_candidates(source: &str, reference: &str, files: &BTreeSet<String>) 
 
 impl LocalReader {
     fn scan_workspace_sources(&self, mut visit: impl FnMut(SourceIndex)) -> Result<ScanStats> {
-        self.scan_sources_with_fingerprint(false, |index, _, _| visit(index))
+        self.scan_sources_with_fingerprint(false, true, |index, _, _| visit(index))
     }
 
     fn scan_sources_with_fingerprint(
         &self,
         fingerprint: bool,
+        allow_cache: bool,
         mut visit: impl FnMut(SourceIndex, String, u64),
     ) -> Result<ScanStats> {
         let mut stats = ScanStats::default();
-        let mut cache = cache::ScanCache::start(self);
+        let mut cache = if allow_cache {
+            cache::ScanCache::start(self)
+        } else {
+            None
+        };
         for entry in self.walk() {
             let entry =
                 entry.map_err(|_| LocalReadError::Denied("source index traversal failed"))?;
