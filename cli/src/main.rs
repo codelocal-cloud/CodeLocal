@@ -31,6 +31,7 @@ Available in isolated Rust beta:
   codelocal lsp-definition <id> <file> <line> <column>   Same-file Rust definition (UTF-16)
   codelocal lsp-references <id> <file> <line> <column>  Same-file Rust references (UTF-16)
   codelocal lsp-hover <id> <file> <line> <column>       Rust Analyzer hover text (local)
+  codelocal lsp-graph <id> <root.rs> <file.rs> <line> <column> <definition|references|callers|callees> [extra.rs...]
   codelocal index-cache-clear        Delete the optional local beta index cache
   codelocal local-info <id> <file>   Inspect local file metadata inside a granted workspace
   codelocal local-read <id> <file>   Read bounded local text (no network)
@@ -166,6 +167,27 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             };
             let result = reader.rust_lsp_query(&args[2], query)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
+            );
+            Ok(())
+        }
+        "lsp-graph" if args.len() >= 7 => {
+            use codelocal::localfs::RustGraphQuery;
+            let registry = Registry::beta_default().map_err(|err| err.to_string())?;
+            let reader =
+                LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
+            let line = args[4].parse::<u64>().map_err(|_| "invalid line")?;
+            let column = args[5].parse::<u64>().map_err(|_| "invalid column")?;
+            let query = match args[6].as_str() {
+                "definition" => RustGraphQuery::Definition,
+                "references" => RustGraphQuery::References,
+                "callers" => RustGraphQuery::Callers,
+                "callees" => RustGraphQuery::Callees,
+                _ => return Err("invalid graph query".into()),
+            };
+            let result = reader.rust_graph(&args[2], &args[3], line, column, query, &args[7..])?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?

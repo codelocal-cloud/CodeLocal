@@ -10,6 +10,9 @@ use std::{
     time::Duration,
 };
 
+mod multi;
+pub use multi::RustGraphQuery;
+
 const SOURCE_CAP: u64 = 256 * 1024;
 const MESSAGE_CAP: usize = 2 * 1024 * 1024;
 const RESULT_CAP: usize = 200;

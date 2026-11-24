@@ -7,7 +7,7 @@ mod lsp;
 mod search;
 pub use edit::EditResult;
 pub use index::{DependencyMap, SourceIndex, SymbolSearch};
-pub use lsp::RustLspQuery;
+pub use lsp::{RustGraphQuery, RustLspQuery};
 
 /// Clear the optional local beta index cache without touching the workspace.
 pub fn clear_index_cache(registry: &Registry) -> Result<bool> {
