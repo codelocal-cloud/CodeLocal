@@ -458,7 +458,9 @@ fn signed_post(
     if c.server_url != origin
         || !matches!(
             path,
-            "/api/client/workspaces/sync" | "/api/client/auth/logout"
+            "/api/client/workspaces/sync"
+                | "/api/client/auth/logout"
+                | "/api/client/knowledge/sync"
         )
     {
         return Err("refusing signed request to unknown beta origin/path".into());
@@ -564,6 +566,53 @@ pub(crate) fn sync_metadata(expected: Option<&str>) -> Result<Vec<String>, SyncF
         .into_iter()
         .map(|workspace| workspace.workspace_id)
         .collect())
+}
+
+/// Explicit metadata-only publication or withdrawal. Never called by runtime sync.
+pub fn sync_knowledge(workspace_id: &str, publish: bool) -> Result<serde_json::Value, String> {
+    if workspace_id.is_empty()
+        || matches!(workspace_id, "." | "..")
+        || workspace_id.len() > 80
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid workspace ID".into());
+    }
+    let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+    let origin = beta_url()?;
+    let credential =
+        load_credential(registry.state_dir())?.ok_or("no paired beta device; run login first")?;
+    let action = if publish { "publish" } else { "withdraw" };
+    let snapshot = if publish {
+        let reader = crate::localfs::LocalReader::from_registry(&registry, workspace_id)
+            .map_err(|e| e.to_string())?;
+        Some(reader.brain_summary()?)
+    } else {
+        None
+    };
+    let payload = serde_json::to_vec(
+        &json!({"workspaceId":workspace_id,"action":action,"snapshot":snapshot}),
+    )
+    .map_err(|_| "knowledge encoding failed")?;
+    let response = signed_post(&credential, &origin, "/api/client/knowledge/sync", payload)
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "beta knowledge sync failed ({})",
+            response.status()
+        ));
+    }
+    let result: serde_json::Value = response
+        .json()
+        .map_err(|_| "invalid beta knowledge response")?;
+    if result["workspaceId"] != workspace_id
+        || result["action"] != action
+        || result["acknowledged"] != true
+    {
+        return Err("unexpected beta knowledge acknowledgement".into());
+    }
+    Ok(json!({"workspaceId":workspace_id,"action":action,"acknowledged":true,"metadataOnly":true}))
 }
 
 /// Explicitly revoke a beta device in the Cloud before forgetting its local

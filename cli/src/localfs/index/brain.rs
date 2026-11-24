@@ -225,6 +225,34 @@ fn node_id(kind: &str, path: &str, extra: &str) -> String {
 }
 
 impl LocalReader {
+    /// Explicit cloud export: fixed numeric metadata only, never source paths,
+    /// hashes, symbol names, notes, or local replay credentials.
+    pub fn brain_summary(&self) -> Result<Value, String> {
+        let (manifest, stats) = scan(self, |_| {})?;
+        let mut counts = BTreeMap::from([
+            ("Rust", 0u32),
+            ("Go", 0),
+            ("Python", 0),
+            ("TypeScript", 0),
+            ("JavaScript", 0),
+        ]);
+        for source in &manifest.sources {
+            if let Some(count) = counts.get_mut(source.language.as_str()) {
+                *count += 1;
+            }
+        }
+        let memory = self.brain_memories(1)?;
+        if !current_grant(self) {
+            return Err("workspace grant changed during summary".into());
+        }
+        Ok(
+            json!({"rustFiles":counts["Rust"],"goFiles":counts["Go"],"pythonFiles":counts["Python"],
+            "typescriptFiles":counts["TypeScript"],"javascriptFiles":counts["JavaScript"],
+            "observations":memory["revalidatedCount"],"semanticChecks":memory["semanticCheckCount"],
+            "learnedChecks":memory["learnedCheckCount"],"scanTruncated":stats.truncated}),
+        )
+    }
+
     /// Explicitly update the private single-workspace manifest baseline.
     pub fn brain_refresh(&self) -> Result<Value, String> {
         let dir = super::cache::private_state_dir(&self.index_state_dir, &self.root)
@@ -499,6 +527,35 @@ mod tests {
         assert!(reader.brain_context("connect", 33).is_err());
         assert!(registry.revoke(&grant.workspace_id).unwrap());
         assert!(reader.brain_context("connect", 8).is_err());
+    }
+
+    #[test]
+    fn cloud_summary_is_numeric_and_does_not_export_source_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("private.rs"),
+            "pub fn private_symbol() {} // PRIVATE_BODY",
+        )
+        .unwrap();
+        fs::write(root.join("another.ts"), "function helper() {}").unwrap();
+        fs::write(root.join(".env.rs"), "fn secret() {}").unwrap();
+        let registry = Registry::new(temp.path().join("state"));
+        let grant = registry.grant(&root).unwrap();
+        let reader = LocalReader::from_registry(&registry, &grant.workspace_id).unwrap();
+        reader
+            .brain_remember("private.rs", "private_symbol", 1)
+            .unwrap();
+        let summary = reader.brain_summary().unwrap();
+        assert_eq!(
+            summary,
+            json!({"rustFiles":1,"goFiles":0,"pythonFiles":0,"typescriptFiles":1,"javascriptFiles":0,
+            "observations":1,"semanticChecks":0,"learnedChecks":0,"scanTruncated":false})
+        );
+        assert!(!summary.to_string().contains("private"));
+        fs::write(root.join(".gitignore"), "private.rs\n").unwrap();
+        assert_eq!(reader.brain_summary().unwrap()["observations"], 0);
     }
 
     #[test]

@@ -11,6 +11,10 @@ mod devices;
 mod device_logout;
 pub mod device_signing;
 mod invite;
+mod knowledge;
+mod knowledge_dashboard;
+#[cfg(test)]
+mod knowledge_e2e;
 mod mailer;
 mod oauth;
 mod overview;
@@ -133,6 +137,13 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
         )
         .route("/api/v1/dashboard/overview", get(overview::overview))
         .route("/api/v1/workspaces", get(workspaces::catalog))
+        .route("/api/v1/knowledge/graph", get(knowledge_dashboard::graph))
+        .route("/api/v1/knowledge/health", get(knowledge_dashboard::health))
+        .route("/api/v1/code/graph", get(knowledge_dashboard::code_graph))
+        .route(
+            "/api/client/knowledge/sync",
+            axum::routing::post(knowledge::sync),
+        )
         .route(
             "/api/client/workspaces/sync",
             axum::routing::post(workspaces::sync),

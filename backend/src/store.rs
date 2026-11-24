@@ -463,6 +463,7 @@ include!("store_admin.rs");
 include!("store_runtime_settings.rs");
 include!("store_runtime_secrets.rs");
 include!("store_oauth.rs");
+include!("store_knowledge.rs");
 
 #[cfg(test)]
 mod tests {
@@ -1226,6 +1227,46 @@ mod tests {
             store.list_workspace_catalog(&guest_id).await.unwrap().len(),
             1
         );
+        let guest_knowledge = KnowledgeSnapshot {
+            rust_files: 0,
+            go_files: 0,
+            python_files: 3,
+            typescript_files: 0,
+            javascript_files: 0,
+            observations: 1,
+            semantic_checks: 0,
+            learned_checks: 0,
+            scan_truncated: false,
+        };
+        assert!(
+            store
+                .publish_knowledge(
+                    &guest_device,
+                    &guest_ws.workspace_id,
+                    Some(&guest_knowledge)
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.knowledge_catalog(&guest_id).await.unwrap().len(), 1);
+        assert!(store.knowledge_catalog(&user_id).await.unwrap().is_empty());
+        let graph = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/knowledge/graph")
+                    .header(header::COOKIE, &combined)
+                    .header(header::USER_AGENT, "CodeLocal Integration Test/1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph.status(), StatusCode::OK);
+        let graph: serde_json::Value =
+            serde_json::from_slice(&graph.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(graph["stats"]["workspaceSnapshots"], 0);
+        assert!(!graph.to_string().contains("Guest only"));
         // The owner's new OAuth grant must not see the guest's real registered workspace.
         let isolation_client = store
             .register_oauth_client("CI catalog isolation", &[callback.to_owned()])
@@ -1311,6 +1352,17 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        assert!(store.knowledge_catalog(&guest_id).await.unwrap().is_empty());
+        assert!(
+            !store
+                .publish_knowledge(
+                    &guest_device,
+                    &guest_ws.workspace_id,
+                    Some(&guest_knowledge)
+                )
+                .await
+                .unwrap()
         );
         assert!(
             store
@@ -1482,6 +1534,16 @@ mod tests {
             system_app: false,
         };
         assert_eq!(store.sync_workspaces(&device, &[ws]).await.unwrap(), 0);
+        crate::knowledge_e2e::verify_signed_knowledge(
+            &app,
+            &store,
+            &device,
+            &socket_fixture_secret,
+            &signing,
+            &combined,
+            &guest_id,
+        )
+        .await;
         let settings_path = format!(
             "/api/v1/runtime/settings?scope=workspace&deviceId={}&workspaceId=my-beta-workspace",
             device.device_id
@@ -1924,6 +1986,7 @@ mod tests {
             false
         );
         assert_eq!(store.sync_workspaces(&device, &[]).await.unwrap(), 1);
+        assert!(store.knowledge_catalog(&user_id).await.unwrap().is_empty());
         assert!(
             store
                 .runtime_preference(&user_id, &device.device_id, "my-beta-workspace")

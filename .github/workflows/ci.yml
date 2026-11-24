@@ -14,10 +14,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy, rustfmt, rust-analyzer
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test -p codelocal real_rust_analyzer -- --ignored
   rust-beta-integration:
     name: Rust beta isolated PostgreSQL / Redis E2E
     runs-on: ubuntu-latest
@@ -74,6 +75,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/migrations/005_beta_runtime_settings.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/006_beta_runtime_secrets.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/007_beta_oauth.sql
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/008_beta_knowledge.sql
       - name: Auth → pairing → workspace → nonce/revocation E2E
         run: |
           set -euo pipefail

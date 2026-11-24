@@ -33,6 +33,9 @@ Available in isolated Rust beta:
   codelocal lsp-hover <id> <file> <line> <column>       Rust Analyzer hover text (local)
   codelocal lsp-graph <id> <root.rs> <file.rs> <line> <column> <definition|references|callers|callees> [extra.rs...]
   codelocal brain-refresh <id>      Persist a bounded local source manifest and delta
+  codelocal brain-summary <id>      Preview numeric-only knowledge export locally
+  codelocal brain-sync <id>         Explicitly publish numeric-only beta knowledge metadata
+  codelocal brain-withdraw <id>     Withdraw this device's beta knowledge snapshot
   codelocal brain-graph <id>        Inspect a fresh lexical candidate knowledge graph
   codelocal brain-context <id> <query> [limit]  Rank live source candidates with evidence
   codelocal brain-remember <id> <file> <symbol> <line>  Record a verified lexical observation
@@ -207,14 +210,22 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "brain-refresh" | "brain-graph" if args.len() == 2 => {
+        "brain-sync" | "brain-withdraw" if args.len() == 2 => {
+            let result = codelocal::pair::sync_knowledge(&args[1], command == "brain-sync")?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "brain-refresh" | "brain-graph" | "brain-summary" if args.len() == 2 => {
             let registry = Registry::beta_default().map_err(|err| err.to_string())?;
             let reader =
                 LocalReader::from_registry(&registry, &args[1]).map_err(|err| err.to_string())?;
-            let result = if command == "brain-refresh" {
-                reader.brain_refresh()?
-            } else {
-                reader.brain_graph()?
+            let result = match command {
+                "brain-refresh" => reader.brain_refresh()?,
+                "brain-summary" => reader.brain_summary()?,
+                _ => reader.brain_graph()?,
             };
             println!(
                 "{}",

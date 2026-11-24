@@ -11,7 +11,7 @@ This `beta` branch preserves the exact CodeLocal Next.js 16 / React 19 frontend 
 | `backend/` | Rust beta auth/session/OTP password reset, device pairing/revocation, signed workspace sync, presence WebSocket, PostgreSQL Usage API, Overview, Invite/Referral, read-only Admin API persisted workspace runtime preferences and encrypted Runtime Secrets. **Secrets CI passed on f874864; authorization-code/PKCE OAuth source added; OAuth E2E pending** |
 | `backend/src/device_signing.rs` | Go-compatible Ed25519 verifier and one-time Redis nonce now gate workspace sync and runtime WebSocket upgrade; no privileged file/terminal/MCP endpoint |
 | `backend/compose.beta.yml` | Isolated loopback PostgreSQL+Redis test stack (Docker daemon must be running) |
-| `backend/migrations/` | Isolated beta auth, device/pairing, workspace, usage, runtime preference, secret and OAuth SQL (001–007), never applied to production |
+| `backend/migrations/` | Isolated beta auth, device/pairing, workspace, usage, runtime preference, secret, OAuth and aggregate knowledge SQL (001–008), never applied to production |
 | `docs/architecture/` | Contract parity plan, migration waves and execution reports |
 
 **This beta is NOT production-ready.** Signed workspace metadata sync and a **presence-only** WebSocket runtime are implemented in Rust; remote workspace activation, privileged command dispatch, full revocation protocol, 14 MCP tool behaviors, Plugins, Project Brain, chat, knowledge, social and many other services are not yet ported. A route exists only if it implements a real slice of its domain. No authenticated state or device presence is fabricated.
@@ -59,12 +59,16 @@ cargo run -p codelocal -- approvals
 cargo run -p codelocal -- approvals approve <approval-id>
 # Or reject: cargo run -p codelocal -- approvals deny <approval-id>
 cargo run -p codelocal -- sync  # signed metadata only; no paths or remote host execution
+# Optional: preview then explicitly publish only numeric Project Brain counts.
+cargo run -p codelocal -- brain-summary <workspace-id>
+cargo run -p codelocal -- brain-sync <workspace-id>
+cargo run -p codelocal -- brain-withdraw <workspace-id>
 cargo run -p codelocal -- runtime --once # one signed WebSocket registration check
 cargo run -p codelocal -- runtime        # foreground presence + heartbeat; Ctrl+C to stop
 # When testing is finished: cargo run -p codelocal -- logout
 ```
 
-A fresh Compose PostgreSQL volume executes `001_beta_auth.sql`, `002_beta_devices.sql`, `003_beta_workspaces.sql`, `004_beta_usage.sql`, `005_beta_runtime_settings.sql`, `006_beta_runtime_secrets.sql` and `007_beta_oauth.sql` in order. Existing volumes do not automatically replay migrations. This is an **isolated local-only subset** of Go migrations and must never be applied to the existing production database. The beta auth store refuses non-loopback database hosts and databases not named with `beta`.
+A fresh Compose PostgreSQL volume executes `001_beta_auth.sql`, `002_beta_devices.sql`, `003_beta_workspaces.sql`, `004_beta_usage.sql`, `005_beta_runtime_settings.sql`, `006_beta_runtime_secrets.sql`, `007_beta_oauth.sql` and `008_beta_knowledge.sql` in order. Existing volumes do not automatically replay migrations. This is an **isolated local-only subset** of Go migrations and must never be applied to the existing production database. The beta auth store refuses non-loopback database hosts and databases not named with `beta`.
 
 ```sh
 cargo fmt --all -- --check
