@@ -6,6 +6,8 @@ mod git;
 mod index;
 mod lsp;
 mod search;
+#[cfg(unix)]
+mod verify;
 pub use edit::EditResult;
 pub use index::brain::{
     clear_manifest as clear_brain_manifest, clear_memories as clear_brain_memories,

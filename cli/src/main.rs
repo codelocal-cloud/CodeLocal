@@ -23,6 +23,8 @@ Available in isolated Rust beta:
   codelocal sync                     Sync signed workspace metadata to beta cloud
   codelocal logout                   Signed beta credential revoke + local sign-out
   codelocal git-revision <id>        Inspect root Git HEAD/branch ref (local, read-only)
+  codelocal verify-run <id> --trusted-project <profile...>  Run 1-4 fixed Cargo checks locally
+    profiles: cargo-fmt, cargo-check, cargo-test, cargo-clippy (trusted code only)
   codelocal project-map <id>         Inspect bounded project structure locally
   codelocal source-index <id> <file>  List lexical symbols and import candidates
   codelocal symbol-search <id> <name> [limit]  Find exact declaration candidates
@@ -369,6 +371,29 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "verify-run" if args.len() >= 4 && args[2] == "--trusted-project" => {
+            #[cfg(unix)]
+            {
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                let reader =
+                    LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
+                let result = reader.run_verification(&args[3..], true)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                );
+                if result["allChecksPassed"] != true {
+                    return Err("one or more verification checks did not pass".into());
+                }
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("trusted verification profiles currently require Unix process controls".into())
+        }
+        "verify-run" => Err(
+            "use verify-run <id> --trusted-project <profile...>; trusted host execution only"
+                .into(),
+        ),
         "git-revision" if args.len() == 2 => {
             let registry = Registry::beta_default().map_err(|e| e.to_string())?;
             let reader =

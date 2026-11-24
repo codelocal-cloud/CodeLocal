@@ -19,6 +19,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test -p codelocal real_rust_analyzer -- --ignored
+      - run: cargo test -p codelocal real_cargo_verification_cli_pass_fail_and_consent -- --ignored
   rust-beta-integration:
     name: Rust beta isolated PostgreSQL / Redis E2E
     runs-on: ubuntu-latest
