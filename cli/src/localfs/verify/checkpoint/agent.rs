@@ -1,0 +1,530 @@
+//! Bounded explicit local verification plans. No model-generated shell,
+//! arbitrary edits, remote execution, or automatic restart.
+use super::super::{CHECK_TIMEOUT, LocalReader, Profile, command_for, current_grant, run_process};
+use super::{CAP, dir, existing_at, hex_id, lock, manifest, reader_dir, scope, write_at};
+use crate::{
+    localfs::{bounded_bytes, open_beneath, validated_segments},
+    workspace::Registry,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::Instant,
+};
+
+const FILE: &str = "agent-checkpoint-v1.json";
+const MAX_PLAN: usize = 16 * 1024;
+const MAX_STEPS: usize = 8;
+const MAX_ATTEMPTS: u32 = 10;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Plan {
+    version: u32,
+    steps: Vec<Step>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Step {
+    id: String,
+    depends_on: Vec<String>,
+    operation: Operation,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    FileHash { path: String, sha256: String },
+    GitRevision { commit: String },
+    Cargo { profile: String },
+}
+impl Operation {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::FileHash { .. } => "file_hash",
+            Self::GitRevision { .. } => "git_revision",
+            Self::Cargo { .. } => "cargo",
+        }
+    }
+}
+fn valid_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+impl Plan {
+    fn parse(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_PLAN {
+            return Err("agent plan exceeds 16 KiB".into());
+        }
+        let p: Self = serde_json::from_str(raw).map_err(|_| "invalid agent plan schema")?;
+        if p.version != 1 || p.steps.is_empty() || p.steps.len() > MAX_STEPS {
+            return Err("agent requires 1-8 steps in a version 1 plan".into());
+        }
+        let mut ids = HashSet::new();
+        let mut profiles = HashSet::new();
+        for step in &p.steps {
+            if !valid_id(&step.id)
+                || ids.contains(&step.id)
+                || step.depends_on.len() > MAX_STEPS
+                || step.depends_on.iter().any(|d| !ids.contains(d))
+                || step.depends_on.iter().collect::<HashSet<_>>().len() != step.depends_on.len()
+            {
+                return Err(
+                    "step IDs must be unique and dependencies must be distinct earlier steps"
+                        .into(),
+                );
+            }
+            match &step.operation {
+                Operation::FileHash { path, sha256 } => {
+                    if path.len() > 1024
+                        || !validated_segments(path).is_ok_and(|p| p.join("/") == *path)
+                        || !hex_id(sha256, 64)
+                    {
+                        return Err("invalid file hash assertion".into());
+                    }
+                }
+                Operation::GitRevision { commit } => {
+                    if !(hex_id(commit, 40) || hex_id(commit, 64))
+                        || commit.bytes().all(|b| b == b'0')
+                    {
+                        return Err("invalid Git revision assertion".into());
+                    }
+                }
+                Operation::Cargo { profile } => {
+                    if Profile::parse(profile).is_none() || !profiles.insert(profile) {
+                        return Err("unknown or repeated Cargo profile".into());
+                    }
+                }
+            }
+            ids.insert(step.id.clone());
+        }
+        Ok(p)
+    }
+    fn digest(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "agent plan encoding failed")?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+    fn has_cargo(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s.operation, Operation::Cargo { .. }))
+    }
+    fn labels(&self) -> Vec<Label> {
+        self.steps
+            .iter()
+            .map(|s| Label {
+                id: s.id.clone(),
+                kind: s.operation.kind().into(),
+            })
+            .collect()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Label {
+    id: String,
+    kind: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Receipt {
+    step_id: String,
+    kind: String,
+    passed: bool,
+    code: String,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+}
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Running,
+    Passed,
+    Failed,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct State {
+    version: u32,
+    id: String,
+    scope: String,
+    plan_hash: String,
+    attempt: u32,
+    steps: Vec<Label>,
+    phase: Phase,
+    active: Option<usize>,
+    receipts: Vec<Receipt>,
+}
+impl State {
+    fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        if self.version != 1
+            || !hex_id(&self.id, 32)
+            || !hex_id(&self.scope, 64)
+            || !hex_id(&self.plan_hash, 64)
+            || !(1..=MAX_ATTEMPTS).contains(&self.attempt)
+            || self.steps.is_empty()
+            || self.steps.len() > MAX_STEPS
+            || self.receipts.len() > self.steps.len()
+            || !self.steps.iter().all(|s| {
+                valid_id(&s.id)
+                    && matches!(s.kind.as_str(), "file_hash" | "git_revision" | "cargo")
+                    && ids.insert(&s.id)
+            })
+        {
+            return false;
+        }
+        if !self.receipts.iter().enumerate().all(|(i, r)| {
+            let label = &self.steps[i];
+            r.step_id == label.id
+                && r.kind == label.kind
+                && (r.passed || i + 1 == self.receipts.len())
+                && if r.passed {
+                    r.code == "passed"
+                        && if r.kind == "cargo" {
+                            r.exit_code == Some(0)
+                        } else {
+                            r.exit_code.is_none()
+                        }
+                } else {
+                    matches!(
+                        r.code.as_str(),
+                        "mismatch"
+                            | "unavailable"
+                            | "check_failed"
+                            | "grant_changed"
+                            | "manifest_changed"
+                    )
+                }
+        }) {
+            return false;
+        }
+        let all = self.receipts.iter().all(|r| r.passed);
+        match self.phase {
+            Phase::Running => {
+                all && self.active == Some(self.receipts.len())
+                    && self.receipts.len() < self.steps.len()
+            }
+            Phase::Passed => {
+                all && self.active.is_none() && self.receipts.len() == self.steps.len()
+            }
+            Phase::Failed => !all && self.active.is_none(),
+        }
+    }
+    fn report(&self, r: &LocalReader) -> Value {
+        json!({"workspaceId":r.workspace_id,"agentRunId":self.id,"planHash":self.plan_hash,"attempt":self.attempt,
+            "state":match self.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed"},
+            "steps":self.steps,"activeStep":self.active,"receipts":self.receipts,
+            "requiredSteps":self.steps.len(),"passedSteps":self.receipts.iter().filter(|r|r.passed).count(),
+            "allStepsPassed":self.phase==Phase::Passed,"historical":true,"taskVerified":false,"currentTreeVerified":false,
+            "securityVerified":false,"sandboxed":false,"persistent":true,"scope":"bounded_local_verification_plan"})
+    }
+}
+fn read(d: &Path) -> Result<Option<State>, String> {
+    let Some(file) = existing_at(d, FILE)? else {
+        return Ok(None);
+    };
+    let n = file
+        .metadata()
+        .map_err(|_| "agent checkpoint metadata unavailable")?
+        .len();
+    let bytes = bounded_bytes(file, n, CAP).map_err(|_| "agent checkpoint exceeds limit")?;
+    let state: State = serde_json::from_slice(&bytes).map_err(|_| "agent checkpoint corrupt")?;
+    if !state.valid() {
+        return Err("agent checkpoint invalid".into());
+    }
+    Ok(Some(state))
+}
+fn write(d: &Path, s: &State) -> Result<(), String> {
+    if !s.valid() {
+        return Err("invalid agent checkpoint transition".into());
+    }
+    write_at(
+        d,
+        FILE,
+        &serde_json::to_vec(s).map_err(|_| "agent checkpoint encoding failed")?,
+    )
+}
+fn file_hash(r: &LocalReader, path: &str) -> Option<String> {
+    let parts = validated_segments(path).ok()?;
+    let f = open_beneath(&r.root, &parts).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return None;
+    }
+    let bytes = bounded_bytes(f, m.len(), super::super::super::MAX_HASH_BYTES).ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+fn execute(r: &LocalReader, step: &Step, runtime: &tokio::runtime::Runtime) -> Receipt {
+    let start = Instant::now();
+    let mut code = "unavailable";
+    let mut exit_code = None;
+    if !current_grant(r) {
+        code = "grant_changed";
+    } else {
+        match &step.operation {
+            Operation::FileHash { path, sha256 } => {
+                if let Some(actual) = file_hash(r, path) {
+                    code = if actual == *sha256 {
+                        "passed"
+                    } else {
+                        "mismatch"
+                    };
+                }
+            }
+            Operation::GitRevision { commit } => {
+                if let Ok(revision) = r.git_revision().and_then(|v| {
+                    serde_json::to_value(v).map_err(|_| "revision unavailable".into())
+                }) {
+                    code = if revision["commit"].as_str() == Some(commit.as_str()) {
+                        "passed"
+                    } else {
+                        "mismatch"
+                    };
+                }
+            }
+            Operation::Cargo { profile } => {
+                if let (Some(p), Ok(before)) = (Profile::parse(profile), manifest(r))
+                    && let Ok(result) = runtime.block_on(run_process(
+                        command_for(r, p),
+                        p.name(),
+                        CHECK_TIMEOUT,
+                        || current_grant(r),
+                    ))
+                {
+                    exit_code = result.exit_code;
+                    code = if !result.success {
+                        "check_failed"
+                    } else if manifest(r).is_ok_and(|after| after == before) {
+                        "passed"
+                    } else {
+                        "manifest_changed"
+                    };
+                }
+            }
+        }
+    }
+    if !current_grant(r) {
+        code = "grant_changed";
+    }
+    Receipt {
+        step_id: step.id.clone(),
+        kind: step.operation.kind().into(),
+        passed: code == "passed",
+        code: code.into(),
+        duration_ms: start.elapsed().as_millis() as u64,
+        exit_code,
+    }
+}
+fn run(r: &LocalReader, d: &Path, mut state: State, plan: &Plan) -> Result<Value, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "agent runtime unavailable")?;
+    write(d, &state)?;
+    for (i, step) in plan.steps.iter().enumerate() {
+        let receipt = execute(r, step, &runtime);
+        let passed = receipt.passed;
+        state.receipts.push(receipt);
+        if !passed || i + 1 == plan.steps.len() {
+            state.active = None;
+            state.phase = if passed { Phase::Passed } else { Phase::Failed };
+            write(d, &state)?;
+            break;
+        }
+        state.active = Some(i + 1);
+        write(d, &state)?;
+    }
+    if !current_grant(r) {
+        return Err("workspace grant changed; checkpoint retained privately".into());
+    }
+    Ok(state.report(r))
+}
+impl LocalReader {
+    /// Validate the entire plan before any execution; never read paths or spawn tools.
+    pub fn agent_plan(&self, raw: &str) -> Result<Value, String> {
+        let p = Plan::parse(raw)?;
+        if !current_grant(self) {
+            return Err("workspace grant changed".into());
+        }
+        Ok(
+            json!({"workspaceId":self.workspace_id,"planHash":p.digest()?,"plan":p,"requiresTrustedProject":p.has_cargo(),
+            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS}),
+        )
+    }
+    pub fn agent_run(&self, raw: &str, trusted: bool) -> Result<Value, String> {
+        let plan = Plan::parse(raw)?;
+        if plan.has_cargo() && !trusted {
+            return Err("Cargo steps require explicit trusted-project consent".into());
+        }
+        let d = reader_dir(self)?;
+        let _guard = lock(&d)?;
+        if read(&d)?.is_some() {
+            return Err("agent checkpoint exists; inspect, retry or clear explicitly".into());
+        }
+        if plan.has_cargo() {
+            manifest(self)?;
+        }
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| "agent run ID unavailable")?;
+        let state = State {
+            version: 1,
+            id: hex::encode(random),
+            scope: scope(self),
+            plan_hash: plan.digest()?,
+            attempt: 1,
+            steps: plan.labels(),
+            phase: Phase::Running,
+            active: Some(0),
+            receipts: vec![],
+        };
+        run(self, &d, state, &plan)
+    }
+    pub fn agent_status(&self) -> Result<Value, String> {
+        let d = reader_dir(self)?;
+        let _guard = lock(&d)?;
+        let s = read(&d)?.ok_or("no agent checkpoint")?;
+        if s.scope != scope(self) || !current_grant(self) {
+            return Err("agent checkpoint not available in current grant".into());
+        }
+        Ok(s.report(self))
+    }
+    pub fn agent_retry(
+        &self,
+        raw: &str,
+        trusted: bool,
+        confirmed_stopped: bool,
+    ) -> Result<Value, String> {
+        let plan = Plan::parse(raw)?;
+        if !confirmed_stopped || plan.has_cargo() && !trusted {
+            return Err("explicit retry confirmation and trusted-project consent required".into());
+        }
+        let d = reader_dir(self)?;
+        let _guard = lock(&d)?;
+        let mut s = read(&d)?.ok_or("no agent checkpoint")?;
+        if s.scope != scope(self)
+            || !current_grant(self)
+            || s.plan_hash != plan.digest()?
+            || s.steps != plan.labels()
+        {
+            return Err("exact original plan and current workspace grant required".into());
+        }
+        if s.attempt >= MAX_ATTEMPTS {
+            return Err("agent retry limit reached".into());
+        }
+        if plan.has_cargo() {
+            manifest(self)?;
+        }
+        s.attempt += 1;
+        s.phase = Phase::Running;
+        s.active = Some(0);
+        s.receipts.clear();
+        run(self, &d, s, &plan)
+    }
+}
+pub fn clear_agent_checkpoint(registry: &Registry) -> Result<bool, String> {
+    let d = dir(registry.state_dir())?;
+    let _guard = lock(&d)?;
+    if existing_at(&d, FILE)?.is_none() {
+        return Ok(false);
+    }
+    fs::remove_file(d.join(FILE)).map_err(|_| "agent checkpoint removal failed")?;
+    File::open(&d)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| "agent checkpoint directory sync failed")?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (tempfile::TempDir, Registry, LocalReader) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("sample.txt"), "expected").unwrap();
+        let registry = Registry::new(t.path().join("state"));
+        let g = registry.grant(&root).unwrap();
+        let r = LocalReader::from_registry(&registry, &g.workspace_id).unwrap();
+        (t, registry, r)
+    }
+    fn plan() -> Value {
+        json!({"version":1,"steps":[{"id":"first","dependsOn":[],"operation":{"kind":"file_hash","path":"sample.txt","sha256":hex::encode(Sha256::digest(b"expected"))}},
+            {"id":"second","dependsOn":["first"],"operation":{"kind":"file_hash","path":"sample.txt","sha256":hex::encode(Sha256::digest(b"expected"))}}]})
+    }
+    #[test]
+    fn invalid_plan_is_rejected_before_any_checkpoint() {
+        let (_t, reg, r) = fixture();
+        for invalid in [
+            json!({"version":1,"steps":[{"id":"a","dependsOn":["a"],"operation":{"kind":"cargo","profile":"cargo-test"}}]}),
+            json!({"version":1,"steps":[{"id":"a","dependsOn":[],"operation":{"kind":"shell","command":"echo nope"}}]}),
+            json!({"version":1,"steps":[{"id":"a","dependsOn":[],"operation":{"kind":"file_hash","path":"../private","sha256":"a".repeat(64)}}]}),
+            json!({"version":1,"steps":[{"id":"a","dependsOn":[],"operation":{"kind":"file_hash","path":".env","sha256":"a".repeat(64)}}]}),
+            json!({"version":1,"steps":[{"id":"a","dependsOn":[],"operation":{"kind":"cargo","profile":"cargo-test"}}]}),
+        ] {
+            assert!(r.agent_run(&invalid.to_string(), false).is_err());
+        }
+        assert!(!reg.state_dir().join(FILE).exists());
+    }
+    #[test]
+    fn ordered_plan_fails_closed_and_retries_exact_plan() {
+        let (_t, reg, r) = fixture();
+        let raw = plan().to_string();
+        assert_eq!(r.agent_plan(&raw).unwrap()["executionStarted"], false);
+        fs::write(r.root.join("sample.txt"), "wrong").unwrap();
+        let failed = r.agent_run(&raw, false).unwrap();
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["receipts"].as_array().unwrap().len(), 1);
+        assert_eq!(failed["receipts"][0]["code"], "mismatch");
+        assert!(r.agent_retry(&raw, false, false).is_err());
+        let mut changed = plan();
+        changed["steps"][1]["id"] = json!("changed");
+        assert!(r.agent_retry(&changed.to_string(), false, true).is_err());
+        fs::write(r.root.join("sample.txt"), "expected").unwrap();
+        let passed = r.agent_retry(&raw, false, true).unwrap();
+        assert_eq!(passed["attempt"], 2);
+        assert_eq!(passed["agentRunId"], failed["agentRunId"]);
+        assert_eq!(passed["passedSteps"], 2);
+        assert_eq!(passed["taskVerified"], false);
+        assert_eq!(r.agent_status().unwrap(), passed);
+        let stored = fs::read_to_string(reg.state_dir().join(FILE)).unwrap();
+        assert!(!stored.contains("sample.txt"));
+        assert!(!stored.contains("expected"));
+        assert!(reg.revoke(r.workspace_id()).unwrap());
+        assert!(r.agent_status().is_err());
+        assert!(clear_agent_checkpoint(&reg).unwrap());
+    }
+    #[test]
+    fn linked_file_assertion_and_interrupted_checkpoint() {
+        use std::os::unix::fs::symlink;
+        let (t, reg, r) = fixture();
+        let outside = t.path().join("outside");
+        fs::write(&outside, "expected").unwrap();
+        fs::remove_file(r.root.join("sample.txt")).unwrap();
+        symlink(&outside, r.root.join("sample.txt")).unwrap();
+        assert_eq!(
+            r.agent_run(&plan().to_string(), false).unwrap()["receipts"][0]["code"],
+            "unavailable"
+        );
+        let d = reader_dir(&r).unwrap();
+        let mut s = read(&d).unwrap().unwrap();
+        s.phase = Phase::Running;
+        s.active = Some(0);
+        s.receipts.clear();
+        write(&d, &s).unwrap();
+        let status = r.agent_status().unwrap();
+        assert_eq!(status["state"], "interrupted_or_unknown");
+        assert_eq!(status["allStepsPassed"], false);
+        let guard = lock(&d).unwrap();
+        assert!(r.agent_status().is_err());
+        assert!(clear_agent_checkpoint(&reg).is_err());
+        drop(guard);
+        assert!(clear_agent_checkpoint(&reg).unwrap());
+    }
+}

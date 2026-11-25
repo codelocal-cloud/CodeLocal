@@ -15,7 +15,7 @@ pub use index::brain::{
 pub use index::{DependencyMap, SourceIndex, SymbolSearch};
 pub use lsp::{RustGraphQuery, RustLspQuery};
 #[cfg(unix)]
-pub use verify::clear_checkpoint;
+pub use verify::{clear_agent_checkpoint, clear_checkpoint};
 
 /// Clear the optional local beta index cache without touching the workspace.
 pub fn clear_index_cache(registry: &Registry) -> Result<bool> {

@@ -19,6 +19,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod agent;
+pub use agent::clear_agent_checkpoint;
+
 const FILE: &str = "verification-checkpoint-v1.json";
 const LOCK: &str = "verification-checkpoint-v1.lock";
 const CAP: u64 = 32 * 1024;
@@ -195,7 +198,10 @@ fn lock(dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 fn existing(dir: &Path) -> Result<Option<File>, String> {
-    match open_beneath(dir, &[FILE.into()]) {
+    existing_at(dir, FILE)
+}
+fn existing_at(dir: &Path, name: &str) -> Result<Option<File>, String> {
+    match open_beneath(dir, &[name.into()]) {
         Ok(file) => {
             checked(&file)?;
             Ok(Some(file))
@@ -224,18 +230,24 @@ fn write(dir: &Path, state: &Checkpoint) -> Result<(), String> {
     if !state.valid() || bytes.len() as u64 > CAP {
         return Err("checkpoint invalid or oversized".into());
     }
-    existing(dir)?;
+    write_at(dir, FILE, &bytes)
+}
+fn write_at(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > CAP {
+        return Err("checkpoint exceeds size limit".into());
+    }
+    existing_at(dir, name)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
         .map_err(|_| "checkpoint temporary file unavailable")?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|_| "checkpoint permissions failed")?;
-    temp.write_all(&bytes)
+    temp.write_all(bytes)
         .map_err(|_| "checkpoint write failed")?;
     temp.as_file()
         .sync_all()
         .map_err(|_| "checkpoint sync failed")?;
-    temp.persist(dir.join(FILE))
+    temp.persist(dir.join(name))
         .map_err(|_| "checkpoint commit failed")?;
     File::open(dir)
         .and_then(|d| d.sync_all())

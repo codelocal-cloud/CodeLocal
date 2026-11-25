@@ -29,6 +29,11 @@ Available in isolated Rust beta:
   codelocal verify-status <id>       Inspect historical checkpoint (no execution)
   codelocal verify-retry <id> --trusted-project --confirm-stopped  Restart all checks
   codelocal verify-clear-checkpoint  Forget the single local checkpoint (does not stop processes)
+  codelocal agent-plan <id> <plan-json>      Validate a bounded local verification plan
+  codelocal agent-run <id> <plan-json> [--trusted-project]  Execute explicit plan
+  codelocal agent-status <id>        Inspect historical plan receipts
+  codelocal agent-retry <id> <plan-json> --confirm-stopped [--trusted-project]  Restart exact plan
+  codelocal agent-clear-checkpoint   Forget local agent checkpoint (does not stop processes)
   codelocal project-map <id>         Inspect bounded project structure locally
   codelocal source-index <id> <file>  List lexical symbols and import candidates
   codelocal symbol-search <id> <name> [limit]  Find exact declaration candidates
@@ -374,6 +379,61 @@ fn run(args: &[String]) -> Result<(), String> {
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
             );
             Ok(())
+        }
+        "agent-plan" | "agent-run" | "agent-status" | "agent-retry" => {
+            #[cfg(unix)]
+            {
+                let valid = match command {
+                    "agent-plan" => args.len() == 3,
+                    "agent-run" => {
+                        args.len() == 3 || (args.len() == 4 && args[3] == "--trusted-project")
+                    }
+                    "agent-status" => args.len() == 2,
+                    "agent-retry" => {
+                        (args.len() == 4 || args.len() == 5)
+                            && args[3] == "--confirm-stopped"
+                            && (args.len() == 4 || args[4] == "--trusted-project")
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err("invalid agent plan arguments; see --help".into());
+                }
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                let reader =
+                    LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
+                let result = match command {
+                    "agent-plan" => reader.agent_plan(&args[2])?,
+                    "agent-run" => reader.agent_run(&args[2], args.len() == 4)?,
+                    "agent-status" => reader.agent_status()?,
+                    _ => reader.agent_retry(&args[2], args.len() == 5, true)?,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                );
+                if matches!(command, "agent-run" | "agent-retry")
+                    && result["allStepsPassed"] != true
+                {
+                    return Err("agent plan did not pass".into());
+                }
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("bounded agent plans currently require Unix".into())
+        }
+        "agent-clear-checkpoint" if args.len() == 1 => {
+            #[cfg(unix)]
+            {
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    json!({"removed":codelocal::localfs::clear_agent_checkpoint(&registry)?})
+                );
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("bounded agent plans currently require Unix".into())
         }
         "verify-start" | "verify-status" | "verify-retry" => {
             #[cfg(unix)]
