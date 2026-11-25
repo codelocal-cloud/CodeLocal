@@ -1,4 +1,4 @@
-//! Account-owned beta BYOK configuration. No outbound requests in this slice.
+//! Account-owned beta BYOK configuration and explicitly enabled provider probes.
 use crate::{
     auth::AuthConfig,
     auth_session::{error, identify},
@@ -223,6 +223,36 @@ impl ProviderKey {
         })
     }
 }
+impl ProviderKey {
+    pub(crate) fn open(
+        &self,
+        user: &str,
+        id: &str,
+        s: &Settings,
+        sealed: &Sealed,
+    ) -> Result<Zeroizing<Vec<u8>>, ()> {
+        if self.id != sealed.key_id || !(17..=4112).contains(&sealed.ciphertext.len()) || !s.valid()
+        {
+            return Err(());
+        }
+        let nonce: [u8; 12] = sealed.nonce.as_slice().try_into().map_err(|_| ())?;
+        let mut data = Zeroizing::new(sealed.ciphertext.clone());
+        let len = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad(user, id, s)),
+                &mut data,
+            )
+            .map_err(|_| ())?
+            .len();
+        data.truncate(len);
+        if data.is_empty() || data.len() > 4096 || !data.iter().all(|b| (0x21..=0x7e).contains(b)) {
+            return Err(());
+        }
+        Ok(data)
+    }
+}
 pub(crate) fn valid_id(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
@@ -381,7 +411,7 @@ pub async fn delete(
         Err(_) => store_error(),
     }
 }
-/// Network transport is not enabled until DNS pinning and protocol probes are implemented.
+/// Explicit account-owned, bounded network probe. No provider output is returned.
 pub async fn test_connection(
     State(config): State<AuthConfig>,
     headers: HeaderMap,
@@ -394,13 +424,84 @@ pub async fn test_connection(
     if !valid_id(&id) {
         return error(StatusCode::NOT_FOUND, "provider_not_found");
     }
-    match store.list_ai_providers(&user).await {
-        Ok(providers) if providers.iter().any(|p| p.id == id) => response(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"ok":false,"error":"provider_transport_not_implemented"}),
-        ),
-        Ok(_) => error(StatusCode::NOT_FOUND, "provider_not_found"),
-        Err(_) => store_error(),
+    let snapshot = match store.ai_provider_probe_snapshot(&user, &id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "provider_not_found"),
+        Err(_) => return store_error(),
+    };
+    if !snapshot.provider.settings.enabled {
+        return error(StatusCode::CONFLICT, "provider_disabled");
+    }
+    if std::env::var("CODELOCAL_BETA_PROVIDER_PROBES").as_deref() != Ok("1") {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false,"error":"provider_probes_disabled"}),
+        );
+    }
+    let Some(key) = ProviderKey::from_env() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secure_provider_storage_not_configured",
+        );
+    };
+    for (scope, subject, limit) in [
+        ("beta-provider-probe-account", user.as_str(), 10),
+        ("beta-provider-probe-global", "all", 60),
+    ] {
+        match store.rate_limit(scope, subject, limit, 60).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error(StatusCode::TOO_MANY_REQUESTS, "provider_probe_rate_limited");
+            }
+            Err(_) => return store_error(),
+        }
+    }
+    // Limit concurrent outbound probes per backend process; never queue.
+    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(_permit) = PROBES.try_acquire() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "provider_probe_busy");
+    };
+    let plaintext = match key.open(&user, &id, &snapshot.provider.settings, &snapshot.sealed) {
+        Ok(v) => v,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_credential_unavailable",
+            );
+        }
+    };
+    let credential = match std::str::from_utf8(&plaintext) {
+        Ok(v) => v,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_credential_unavailable",
+            );
+        }
+    };
+    // A later concurrent update or delete cannot attach this result to a
+    // different configuration. Already-started requests cannot be recalled.
+    let result = crate::provider_transport::probe(&snapshot.provider.settings, credential).await;
+    drop(plaintext);
+    let (status, message) = match result {
+        Ok(()) => ("ok", "Provider returned a valid assistant response."),
+        Err(e) => ("error", e.code()),
+    };
+    match store
+        .record_ai_provider_probe(&user, &id, snapshot.revision, status, message)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::CONFLICT, "provider_changed_during_probe"),
+        Err(_) => return store_error(),
+    }
+    if result.is_ok() {
+        response(
+            StatusCode::OK,
+            json!({"ok":true,"provider":Provider{last_test_status:status.into(),last_test_message:message.into(),..snapshot.provider}}),
+        )
+    } else {
+        response(StatusCode::BAD_GATEWAY, json!({"ok":false,"error":message}))
     }
 }
 #[cfg(test)]
@@ -478,19 +579,16 @@ mod tests {
         let b = key.seal("user", "provider", &s, "test-key").unwrap();
         assert_ne!(a.nonce, b.nonce);
         assert_ne!(a.ciphertext, b.ciphertext);
-        let decrypt = |user: &str, settings: &Settings| {
-            let mut data = a.ciphertext.clone();
-            key.key
-                .open_in_place(
-                    Nonce::assume_unique_for_key(a.nonce.as_slice().try_into().unwrap()),
-                    Aad::from(aad(user, "provider", settings)),
-                    &mut data,
-                )
-                .map(|v| v.to_vec())
-                .ok()
-        };
-        assert_eq!(decrypt("user", &s), Some(b"test-key".to_vec()));
+        let decrypt =
+            |user: &str, settings: &Settings| key.open(user, "provider", settings, &a).ok();
+        assert_eq!(decrypt("user", &s).unwrap().as_slice(), b"test-key");
         assert!(decrypt("other", &s).is_none());
+        assert!(key.open("user", "other", &s, &a).is_err());
+        let wrong = ProviderKey::from_hex(&"34".repeat(32)).unwrap();
+        assert!(wrong.open("user", "provider", &s, &a).is_err());
+        let mut corrupt = key.seal("user", "provider", &s, "test-key").unwrap();
+        corrupt.ciphertext[0] ^= 1;
+        assert!(key.open("user", "provider", &s, &corrupt).is_err());
         let mut changed = s.clone();
         changed.base_url = "https://other.example.com".into();
         assert!(decrypt("user", &changed).is_none());

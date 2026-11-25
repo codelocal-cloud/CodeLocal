@@ -16,7 +16,55 @@ fn provider_from_row(
         last_test_message: row.get(3),
     })
 }
+pub(crate) struct ProviderProbeSnapshot {
+    pub provider: crate::ai_providers::Provider,
+    pub sealed: crate::ai_providers::Sealed,
+    pub revision: i64,
+}
 impl AuthStore {
+    pub(crate) async fn ai_provider_probe_snapshot(
+        &self,
+        user: &str,
+        id: &str,
+    ) -> Result<Option<ProviderProbeSnapshot>, StoreError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| unavailable("provider database unavailable"))?;
+        let row=client.query_opt("SELECT id,settings::text,last_test_status,last_test_message,nonce,ciphertext,key_id,updated_at FROM codelocal_beta_ai_providers WHERE user_id=$1 AND id=$2",&[&user,&id]).await.map_err(|_|unavailable("provider probe unavailable"))?;
+        row.map(|r| {
+            Ok(ProviderProbeSnapshot {
+                provider: provider_from_row(&r)?,
+                sealed: crate::ai_providers::Sealed {
+                    nonce: r.get(4),
+                    ciphertext: r.get(5),
+                    key_id: r.get(6),
+                },
+                revision: r.get(7),
+            })
+        })
+        .transpose()
+    }
+    pub(crate) async fn record_ai_provider_probe(
+        &self,
+        user: &str,
+        id: &str,
+        revision: i64,
+        status: &str,
+        message: &str,
+    ) -> Result<bool, StoreError> {
+        if !matches!(status, "ok" | "error") || message.len() > 256 {
+            return Err(unavailable("invalid provider probe result"));
+        }
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| unavailable("provider database unavailable"))?;
+        let n=client.execute("UPDATE codelocal_beta_ai_providers SET last_test_status=$4,last_test_message=$5,updated_at=GREATEST(updated_at+1,$6) WHERE user_id=$1 AND id=$2 AND updated_at=$3",&[&user,&id,&revision,&status,&message,&now_millis()]).await.map_err(|_|unavailable("provider probe result unavailable"))?;
+        Ok(n == 1)
+    }
     pub(crate) async fn list_ai_providers(
         &self,
         user: &str,

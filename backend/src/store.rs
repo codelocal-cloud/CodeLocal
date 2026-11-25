@@ -1167,6 +1167,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let snapshot = store
+            .ai_provider_probe_snapshot(&user_id, pid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .ai_provider_probe_snapshot(&guest_id, pid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            key.open(&user_id, pid, &snapshot.provider.settings, &snapshot.sealed)
+                .unwrap()
+                .as_slice(),
+            b"only-beta-test-provider-key"
+        );
         let updated = app
             .clone()
             .oneshot(provider_request(
@@ -1178,6 +1196,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.status(), StatusCode::OK);
+        assert!(
+            !store
+                .record_ai_provider_probe(&user_id, pid, snapshot.revision, "ok", "fixture")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_ai_provider_probe(&guest_id, pid, snapshot.revision, "ok", "fixture")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(provider_request(
+                    "POST",
+                    &format!("{path}/test"),
+                    &origin,
+                    serde_json::Value::Null
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
         let list = app
             .clone()
             .oneshot(provider_request(

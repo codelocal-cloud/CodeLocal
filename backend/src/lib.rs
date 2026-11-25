@@ -22,6 +22,7 @@ mod overview;
 mod pair;
 mod password;
 mod password_reset;
+mod provider_transport;
 mod public_url;
 mod runtime;
 #[cfg(test)]
