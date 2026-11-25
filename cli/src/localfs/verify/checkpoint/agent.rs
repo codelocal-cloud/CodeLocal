@@ -448,6 +448,43 @@ pub(super) fn aggregate(d: &Path, r: &LocalReader) -> Result<Value, String> {
         "editMayHaveRun":s.steps.iter().position(|l|l.kind=="exact_edit").is_some_and(|i|s.receipts.len()>i||s.active.is_some_and(|a|a>=i))}),
     )
 }
+// Caller holds the shared checkpoint lock. Project only bounded historical
+// outcomes; never include caller-defined labels, hashes or run IDs.
+pub(super) fn verification_report(d: &Path, r: &LocalReader) -> Result<Value, String> {
+    let Some(s) = read(d)? else {
+        return Ok(json!({"state":"no_current_checkpoint"}));
+    };
+    if s.scope != scope(r) {
+        return Ok(json!({"state":"no_current_checkpoint"}));
+    }
+    let steps: Vec<_> = s
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let receipt = s.receipts.get(i);
+            let state = match receipt {
+                Some(r) if r.passed => "passed",
+                Some(_) => "failed",
+                None if s.active == Some(i) => "interrupted_or_unknown",
+                None => "not_recorded",
+            };
+            json!({"position":i+1,"kind":l.kind,"state":state,
+            "code":receipt.map(|r|r.code.as_str()),"exitCode":receipt.and_then(|r|r.exit_code),
+            "durationMs":receipt.map(|r|r.duration_ms),"readRetries":receipt.map(|r|r.read_retries),
+            "cargoProfile":receipt.and_then(|r|r.cargo_profile.as_deref())})
+        })
+        .collect();
+    let edit_index = s.steps.iter().position(|l| l.kind == "exact_edit");
+    Ok(
+        json!({"state":match s.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed"},
+        "attempt":s.attempt,"requiredSteps":s.steps.len(),"recordedSteps":s.receipts.len(),
+        "passedSteps":s.receipts.iter().filter(|r|r.passed).count(),
+        "steps":steps,"regressionAssessment":regression_assessment(&s),
+        "editMayHaveRun":edit_index.is_some_and(|i|s.receipts.len()>i||s.active.is_some_and(|a|a>=i)),
+        "mutationReplayAllowed":false}),
+    )
+}
 fn write(d: &Path, s: &State) -> Result<(), String> {
     if !s.valid() {
         return Err("invalid agent checkpoint transition".into());

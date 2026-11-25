@@ -389,6 +389,54 @@ impl LocalReader {
             "currentTreeVerified":false,"securityVerified":false,"remoteExecutionAvailable":false}),
         )
     }
+    /// Export bounded, redacted historical receipts from both independent
+    /// slots. No source reads, command invocation, or implied combined verdict.
+    pub fn agent_verification_report(&self) -> Result<Value, String> {
+        let d = reader_dir(self)?;
+        let _guard = lock(&d)?;
+        let verification = match read(&d)? {
+            Some(s) if s.scope == scope(self) => {
+                let checks: Vec<_> = s
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let receipt = s.completed.get(i);
+                        let state = match receipt {
+                            Some(r) if r.success => "passed",
+                            Some(_) => "failed",
+                            None if s.active == Some(i) => "interrupted_or_unknown",
+                            None if s.phase == Phase::RunnerError && i == s.completed.len() => {
+                                "runner_error"
+                            }
+                            None => "not_recorded",
+                        };
+                        json!({"position":i+1,"profile":p,"state":state,
+                        "exitCode":receipt.and_then(|r|r.exit_code),
+                        "termination":receipt.map(|r|r.termination.as_str()),
+                        "durationMs":receipt.map(|r|r.duration_ms),
+                        "captureComplete":receipt.map(|r|r.capture_complete),
+                        "outputTruncated":receipt.map(|r|r.output_truncated)})
+                    })
+                    .collect();
+                json!({"state":match s.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed",Phase::RunnerError=>"runner_error"},
+                    "attempt":s.attempt,"requiredChecks":s.profiles.len(),"recordedChecks":s.completed.len(),
+                    "passedChecks":s.completed.iter().filter(|c|c.success).count(),
+                    "manifestUnchangedAtRunEnd":s.manifest_unchanged,"checks":checks})
+            }
+            _ => json!({"state":"no_current_checkpoint"}),
+        };
+        let agent = agent::verification_report(&d, self)?;
+        if !current_grant(self) {
+            return Err("workspace grant changed".into());
+        }
+        Ok(
+            json!({"version":1,"coverage":"local_historical_independent_checkpoints","agent":agent,"verification":verification,
+            "historical":true,"sameRunVerified":false,"executionStarted":false,"automaticRetryAllowed":false,
+            "taskVerified":false,"currentTreeVerified":false,"securityVerified":false,"fullRegressionVerified":false,
+            "remoteExecutionAvailable":false,"signedEvidence":false}),
+        )
+    }
     pub fn verification_status(&self) -> Result<Value, String> {
         let dir = reader_dir(self)?;
         let _lock = lock(&dir)?;
@@ -495,6 +543,20 @@ mod tests {
         assert_eq!(summary["taskVerified"], false);
         assert!(!summary.to_string().contains(&state.manifest_hash));
         assert!(!summary.to_string().contains("cargo-fmt"));
+        let detailed = r.agent_verification_report().unwrap();
+        assert_eq!(detailed["verification"]["checks"][0]["state"], "passed");
+        assert_eq!(
+            detailed["verification"]["checks"][1]["state"],
+            "interrupted_or_unknown"
+        );
+        assert_eq!(
+            detailed["verification"]["checks"][1]["exitCode"],
+            Value::Null
+        );
+        assert_eq!(detailed["sameRunVerified"], false);
+        assert_eq!(detailed["agent"]["state"], "no_current_checkpoint");
+        assert!(!detailed.to_string().contains(&state.manifest_hash));
+        assert!(!detailed.to_string().contains(&state.id));
         assert!(r.verification_retry(true, false).is_err());
         assert!(r.verification_start(&["cargo-fmt".into()], true).is_err());
         let other = t.path().join("other");
@@ -506,14 +568,20 @@ mod tests {
             other.agent_overview().unwrap()["verification"]["state"],
             "no_current_checkpoint"
         );
+        assert_eq!(
+            other.agent_verification_report().unwrap()["verification"]["state"],
+            "no_current_checkpoint"
+        );
         let guard = lock(&d).unwrap();
         assert!(r.verification_status().is_err());
         assert!(r.agent_overview().is_err());
+        assert!(r.agent_verification_report().is_err());
         assert!(clear_checkpoint(&reg).is_err());
         drop(guard);
         assert!(reg.revoke(r.workspace_id()).unwrap());
         assert!(r.verification_status().is_err());
         assert!(r.agent_overview().is_err());
+        assert!(r.agent_verification_report().is_err());
         assert!(clear_checkpoint(&reg).unwrap());
     }
     #[test]
@@ -607,6 +675,7 @@ mod tests {
         symlink(&outside, d.join(FILE)).unwrap();
         assert!(r.verification_status().is_err());
         assert!(r.agent_overview().is_err());
+        assert!(r.agent_verification_report().is_err());
         assert!(clear_checkpoint(&reg).is_err());
         fs::remove_file(d.join(FILE)).unwrap();
         write(&d, &interrupted(&r)).unwrap();

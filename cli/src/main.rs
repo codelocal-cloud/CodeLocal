@@ -34,6 +34,7 @@ Available in isolated Rust beta:
   codelocal agent-apply <id> <plan-json> <plan-hash> --trusted-project  Apply explicit one-file edit and checks
   codelocal agent-status <id>        Inspect historical plan receipts
   codelocal agent-overview <id>      Read aggregate historical checkpoint counts
+  codelocal agent-report <id>        Read redacted historical step/check receipts
   codelocal agent-status-sync <id>   Explicitly publish historical aggregate status
   codelocal agent-status-withdraw <id>  Withdraw published status
   codelocal agent-retry <id> <plan-json> --confirm-stopped [--trusted-project]  Restart exact plan
@@ -460,7 +461,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "agent-plan" | "agent-run" | "agent-apply" | "agent-status" | "agent-overview"
-        | "agent-retry" => {
+        | "agent-report" | "agent-retry" => {
             #[cfg(unix)]
             {
                 let valid = match command {
@@ -469,7 +470,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         args.len() == 3 || (args.len() == 4 && args[3] == "--trusted-project")
                     }
                     "agent-apply" => args.len() == 5 && args[4] == "--trusted-project",
-                    "agent-status" | "agent-overview" => args.len() == 2,
+                    "agent-status" | "agent-overview" | "agent-report" => args.len() == 2,
                     "agent-retry" => {
                         (args.len() == 4 || args.len() == 5)
                             && args[3] == "--confirm-stopped"
@@ -489,6 +490,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "agent-apply" => reader.agent_apply(&args[2], &args[3], true)?,
                     "agent-status" => reader.agent_status()?,
                     "agent-overview" => reader.agent_overview()?,
+                    "agent-report" => reader.agent_verification_report()?,
                     _ => reader.agent_retry(&args[2], args.len() == 5, true)?,
                 };
                 println!(

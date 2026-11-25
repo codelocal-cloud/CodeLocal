@@ -47,6 +47,44 @@ fn local_agent_overview_reports_only_historical_counts() {
     assert_eq!(overview()["currentTreeVerified"], false);
 }
 #[test]
+fn local_agent_report_redacts_labels_and_distinguishes_unrecorded_steps() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("project");
+    let state = t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("private.txt"), "fixture").unwrap();
+    success(invoke(&root, &state, &["grant", "."]));
+    let ws = success(invoke(&root, &state, &["workspaces"]));
+    let id = ws.split('\t').next().unwrap();
+    let report = || {
+        serde_json::from_str::<Value>(&success(invoke(&root, &state, &["agent-report", id])))
+            .unwrap()
+    };
+    assert_eq!(report()["agent"]["state"], "no_current_checkpoint");
+    let hash = hex::encode(Sha256::digest(b"expected"));
+    let raw=json!({"version":1,"steps":[
+        {"id":"private_first","dependsOn":[],"operation":{"kind":"file_hash","path":"private.txt","sha256":hash}},
+        {"id":"private_second","dependsOn":["private_first"],"operation":{"kind":"file_hash","path":"private.txt","sha256":hash}}]}).to_string();
+    assert!(
+        !invoke(&root, &state, &["agent-run", id, &raw])
+            .status
+            .success()
+    );
+    let v = report();
+    assert_eq!(v["agent"]["state"], "failed");
+    assert_eq!(v["agent"]["steps"][0]["code"], "mismatch");
+    assert_eq!(v["agent"]["steps"][1]["state"], "not_recorded");
+    assert_eq!(v["agent"]["steps"][1]["durationMs"], Value::Null);
+    assert_eq!(v["verification"]["state"], "no_current_checkpoint");
+    assert_eq!(v["sameRunVerified"], false);
+    assert_eq!(v["signedEvidence"], false);
+    assert!(!v.to_string().contains("private"));
+    assert!(!v.to_string().contains(&hash));
+    fs::write(root.join("private.txt"), "expected").unwrap();
+    assert_eq!(report()["agent"]["state"], "failed");
+    assert_eq!(report()["currentTreeVerified"], false);
+}
+#[test]
 #[ignore = "requires installed Cargo"]
 fn real_cargo_agent_regression_baseline_cli() {
     let t = tempfile::tempdir().unwrap();
