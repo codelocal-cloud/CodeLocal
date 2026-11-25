@@ -56,7 +56,8 @@ fn catalog(providers: &[Provider]) -> Value {
         .collect();
     let models: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
     json!({"models":models,"model_options":options,"default_model":models.first().copied().unwrap_or(""),
-        "configuredOnly":true,"chatAvailable":false,"automaticFallback":false})
+        "configuredOnly":true,"chatAvailable":false,"automaticFallback":false,
+        "chatMode":"general_text_v1","textStreamingEnabled":std::env::var("CODELOCAL_BETA_CHAT_STREAM").as_deref()==Ok("1")})
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RouteError {

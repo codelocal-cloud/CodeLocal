@@ -178,6 +178,22 @@ function historyMessages(value: unknown): ChatMsg[] {
   }).slice(-50);
 }
 
+function historyPageCursor(value: unknown): number | null {
+  if (!value || typeof value !== "object") return null;
+  const cursor = (value as { nextBefore?: unknown }).nextBefore;
+  return typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor > 0 ? cursor : null;
+}
+
+async function recoverChatRequest(threadId: string, requestId: string, signal: AbortSignal) {
+  try {
+    const params = new URLSearchParams({ threadId, requestId });
+    const response = await fetch(`/api/v1/dashboard/chat/request?${params}`, { credentials: "include", signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+    if (!response.ok) return null;
+    const data = await response.json() as { state?: unknown; reply?: unknown; truncated?: unknown };
+    return data;
+  } catch { return null; }
+}
+
 const chatTransportRetryDelays = [350, 900, 1800];
 
 function createChatRequestId() {
@@ -250,6 +266,9 @@ export function DashboardChat() {
   });
   const [threadActionLoading, setThreadActionLoading] = useState(true);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyCursor, setHistoryCursor] = useState<number | null>(null);
+  const [betaTextChat, setBetaTextChat] = useState(false);
+  const [betaStreamEnabled, setBetaStreamEnabled] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelOptions, setModelOptions] = useState<ChatModelOption[]>([]);
   const [selectedModel, setSelectedModel] = useState("");
@@ -489,6 +508,7 @@ export function DashboardChat() {
       return;
     }
     const controller = new AbortController();
+    queueMicrotask(() => { if (!controller.signal.aborted) setHistoryCursor(null); });
     fetch(`/api/v1/dashboard/chat/history?threadId=${encodeURIComponent(activeThreadId)}`, { credentials: "include", signal: controller.signal })
       .then(async (response) => {
         if (response.status === 401) {
@@ -499,7 +519,10 @@ export function DashboardChat() {
         return response.json() as Promise<unknown>;
       })
       .then((data) => {
-        if (data) setMessages(historyMessages(data));
+        if (data && !controller.signal.aborted) {
+          setMessages(historyMessages(data));
+          setHistoryCursor(historyPageCursor(data));
+        }
       })
       .catch((error: unknown) => {
         if (!(error instanceof DOMException && error.name === "AbortError")) setNotice({ kind: "error", text: t("Could not load chat history") });
@@ -515,18 +538,26 @@ export function DashboardChat() {
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
-      setSelectedModel(activeThreadModel && models.includes(activeThreadModel) ? activeThreadModel : (models.includes("auto") ? "auto" : models[0] || ""));
+      setSelectedModel(betaTextChat && activeThreadModel ? activeThreadModel : activeThreadModel && models.includes(activeThreadModel) ? activeThreadModel : (models.includes("auto") ? "auto" : models[0] || ""));
       const storedWorkspace = activeThreadWorkspaceKey || "auto";
       setSelectedWorkspaceKey(storedWorkspace === "auto" || workspaceItems.some((workspace) => workspaceKey(workspace) === storedWorkspace) ? storedWorkspace : "auto");
     });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadModel, activeThreadWorkspaceKey, models, workspaceItems]);
+  }, [activeThreadId, activeThreadModel, activeThreadWorkspaceKey, models, workspaceItems, betaTextChat]);
 
   async function refreshModelCatalog(preserveSelection = true) {
     try {
       const response = await fetch("/api/v1/dashboard/models", { credentials: "include" });
       if (!response.ok) throw new Error(String(response.status));
-      const data = (await response.json()) as { models?: string[]; model_options?: ChatModelOption[]; default_model?: string };
+      const data = (await response.json()) as { models?: string[]; model_options?: ChatModelOption[]; default_model?: string; chatMode?: string; textStreamingEnabled?: boolean };
+      const beta = data.chatMode === "general_text_v1";
+      setBetaTextChat(beta);
+      setBetaStreamEnabled(beta && data.textStreamingEnabled === true);
+      if (beta) {
+        setMode("ask");
+        setContextMode("off");
+        setSelectedWorkspaceKey("auto");
+      }
       const available = Array.isArray(data.models) ? data.models.filter((model) => typeof model === "string" && model.trim()) : [];
       const options = Array.isArray(data.model_options)
         ? data.model_options.filter((option) => option && typeof option.id === "string" && available.includes(option.id))
@@ -767,6 +798,25 @@ export function DashboardChat() {
     return data.thread;
   }
 
+  async function loadOlderHistory() {
+    if (!activeThreadId || historyCursor === null || historyLoading || loading || threadActionLoading) return;
+    setThreadActionLoading(true);
+    try {
+      const params = new URLSearchParams({ threadId: activeThreadId, before: String(historyCursor) });
+      const response = await fetch(`/api/v1/dashboard/chat/history?${params}`, { credentials: "include" });
+      if (!response.ok) throw new Error("history_page_unavailable");
+      const data: unknown = await response.json();
+      const older = historyMessages(data);
+      followLatestRef.current = false;
+      setMessages((current) => [...older, ...current]);
+      setHistoryCursor(historyPageCursor(data));
+    } catch {
+      setNotice({ kind: "error", text: t("Could not load chat history") });
+    } finally {
+      setThreadActionLoading(false);
+    }
+  }
+
   async function refreshThreads(preferredThreadId?: string) {
     const response = await fetch("/api/v1/dashboard/chat/threads", { credentials: "include" });
     if (!response.ok) return;
@@ -868,6 +918,10 @@ export function DashboardChat() {
   async function startNewTask() {
     if (loading || threadActionLoading || !newTaskWorkspaceKey || !newTaskModel) return;
     const general = newTaskWorkspaceKey === GENERAL_PROJECT_KEY;
+    if (betaTextChat && !general) {
+      setNotice({ kind: "error", text: locale === "vi" ? "Beta hiện chỉ hỗ trợ hội thoại General." : "Beta currently supports General conversations only." });
+      return;
+    }
     const projectKey = general ? "" : newTaskWorkspaceKey;
     setThreadActionLoading(true);
     setNotice(null);
@@ -977,6 +1031,25 @@ export function DashboardChat() {
       return;
     }
 
+    if (betaTextChat) {
+      if (!betaStreamEnabled) {
+        setNotice({ kind: "error", text: locale === "vi" ? "Streaming beta chưa được bật trên server." : "Beta streaming is disabled on the server." });
+        return;
+      }
+      if (mode !== "ask" || contextMode === "aggressive" || image || goal.trim() || selectedWorkspace || activeThread?.workspaceKey) {
+        setNotice({ kind: "error", text: locale === "vi" ? "Beta chỉ hỗ trợ General + Ask, văn bản, không có mục tiêu hoặc workspace." : "Beta supports General + Ask text only, without goals or workspace context." });
+        return;
+      }
+      if (selectedModel !== activeThread?.model || !activeModels.includes(selectedModel)) {
+        setNotice({ kind: "error", text: locale === "vi" ? "Hãy dùng model gốc của hội thoại hoặc tạo hội thoại mới." : "Use the original conversation model or create a new conversation." });
+        return;
+      }
+      if (new TextEncoder().encode(text).length > 8192) {
+        setNotice({ kind: "error", text: locale === "vi" ? "Tin nhắn vượt giới hạn 8 KiB." : "Message exceeds the 8 KiB limit." });
+        return;
+      }
+    }
+
     const pendingImage = image;
     let sendImage: ChatImageMeta | undefined;
     let useMultipartFallback = false;
@@ -1009,11 +1082,13 @@ export function DashboardChat() {
     streamAbortRef.current = controller;
     const finishStoppedResponse = () => {
       finishStoppedAssistant(placeholderIndex, streamedContent, streamedToolCalls);
-      setNotice({ kind: "status", text: t(streamedContent.trim() || streamedToolCalls.length ? "Stopped responding; received content was preserved." : "Stopped before a response was received.") });
+      setNotice({ kind: "status", text: betaTextChat
+        ? (locale === "vi" ? "Đã dừng nhận. Nội dung dở dang có thể chưa được lưu; tải lại hội thoại để kiểm tra." : "Stopped receiving. Partial content may not be saved; reload to check.")
+        : t(streamedContent.trim() || streamedToolCalls.length ? "Stopped responding; received content was preserved." : "Stopped before a response was received.") });
     };
+    const requestId = createChatRequestId();
     try {
-      const requestId = createChatRequestId();
-      const history = messages.slice(-50).map((message) => ({
+      const history = (betaTextChat ? [] : messages.slice(-50)).map((message) => ({
       role: message.role,
       content: message.content,
       image: message.role === "user" ? message.image : undefined,
@@ -1043,7 +1118,8 @@ export function DashboardChat() {
       let completed = false;
       let lastError: unknown;
 
-      for (let attempt = 0; attempt < chatTransportRetryDelays.length; attempt += 1) {
+      const attemptLimit = betaTextChat ? 1 : chatTransportRetryDelays.length;
+      for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
         if (attempt > 0) {
           setNotice({ kind: "status", text: t("Connection unstable · reconnecting automatically ({attempt}/{total})…", { attempt: attempt + 1, total: chatTransportRetryDelays.length }) });
           await waitForChatRetry(chatTransportRetryDelays[attempt - 1], controller.signal);
@@ -1194,7 +1270,7 @@ export function DashboardChat() {
             return;
           }
           lastError = attemptError;
-          if (!isRetryableChatTransportError(attemptError) || attempt === chatTransportRetryDelays.length - 1) {
+          if (!isRetryableChatTransportError(attemptError) || attempt === attemptLimit - 1) {
             throw attemptError;
           }
         }
@@ -1203,6 +1279,22 @@ export function DashboardChat() {
     } catch (error) {
       if (controller.signal.aborted) {
         finishStoppedResponse();
+        return;
+      }
+      if (betaTextChat && requestThreadId) {
+        // Read-only recovery. Never POST the same generation again.
+        const outcome = await recoverChatRequest(requestThreadId, requestId, controller.signal);
+        if (controller.signal.aborted) { finishStoppedResponse(); return; }
+        if (outcome?.state === "completed" && typeof outcome.reply === "string") {
+          updateAssistant(placeholderIndex, outcome.reply, []);
+          setNotice({ kind: "status", text: locale === "vi" ? "Đã khôi phục câu trả lời đã lưu." : "Recovered the saved response." });
+          return;
+        }
+        const detail = outcome?.state === "active"
+          ? (locale === "vi" ? "Request còn hiệu lực; tải lại hội thoại sau. Không tự gửi lại." : "Request is still active; reload the conversation later. It was not resent.")
+          : (locale === "vi" ? "Chưa xác nhận được câu trả lời đã lưu. Tải lại hội thoại trước khi gửi tiếp." : "No saved response was confirmed. Reload the conversation before sending again.");
+        setNotice({ kind: "error", text: detail });
+        if (!streamedContent) finishStoppedAssistant(placeholderIndex, "", []);
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -1226,16 +1318,15 @@ export function DashboardChat() {
   async function clear(thread?: ChatThread) {
     const target = thread ?? activeThread;
     if (!target || !window.confirm(t("Delete all content in “{title}”?", { title: target.title }))) return;
-    if (target.id === activeThreadId) {
-      setMessages([]);
-      setNotice(null);
-    }
+    if (loading || historyLoading || threadActionLoading) return;
+    setThreadActionLoading(true);
     try {
       const response = await fetch(`/api/v1/dashboard/chat/history?threadId=${encodeURIComponent(target.id)}`, { method: "DELETE", credentials: "include" });
       if (!response.ok) throw new Error(String(response.status));
+      if (target.id === activeThreadId) { setMessages([]); setHistoryCursor(null); setNotice(null); }
     } catch {
       setNotice({ kind: "error", text: t("Could not delete chat history on the server") });
-    }
+    } finally { setThreadActionLoading(false); }
   }
 
   function toggleProject(key: string) {
@@ -1243,6 +1334,7 @@ export function DashboardChat() {
   }
 
   function selectThread(thread: ChatThread) {
+    if (loading || historyLoading || threadActionLoading) return;
     setThreadDrawerOpen(false);
     const targetWorkspaceKey = thread.workspaceKey;
     if (targetWorkspaceKey) setExpandedProjects((current) => new Set(current).add(targetWorkspaceKey));
@@ -1260,7 +1352,7 @@ export function DashboardChat() {
   function ThreadRow({ thread }: { thread: ChatThread }) {
     return (
       <div className={`${styles.threadItem} ${treeStyles.threadItem} ${thread.id === activeThreadId ? styles.threadItemActive : ""}`}>
-        <button className={`${styles.threadSelect} ${treeStyles.threadSelect}`} type="button" onClick={() => selectThread(thread)} disabled={loading || historyLoading} title={thread.title}>
+        <button className={`${styles.threadSelect} ${treeStyles.threadSelect}`} type="button" onClick={() => selectThread(thread)} disabled={loading || historyLoading || threadActionLoading} title={thread.title}>
           <AppIcon name="chat" size={15} />
           <span>{thread.title}</span>
         </button>
@@ -1484,11 +1576,14 @@ export function DashboardChat() {
         </div>
 
         <div ref={messagesRef} className={styles.chatMessages} onPaste={onPaste} onScroll={updateScrollFollow}>
+          {betaTextChat && historyCursor !== null && !historyLoading ? (
+            <div className={styles.suggestions}><button type="button" disabled={loading || threadActionLoading} onClick={() => void loadOlderHistory()}>{locale === "vi" ? "Tải tin nhắn cũ hơn" : "Load older messages"}</button></div>
+          ) : null}
           {historyLoading ? <div className={styles.historyLoading}>{t("Loading conversation…")}</div> : messages.length === 0 ? (
             <div className={styles.emptyState}>
               <span className={styles.emptyOrb} aria-hidden="true"><AppIcon name="codelocal" size={27} /></span>
               <strong>{t("Start a task")}</strong>
-              <p>{t("Describe what needs to be done. CodeLocal will read the project, execute the task, and verify the result.")}</p>
+              <p>{betaTextChat ? (locale === "vi" ? "Hỏi AI bằng model BYOK. Beta chưa hỗ trợ thao tác mã nguồn." : "Ask your BYOK model. Code editing is not available in this beta yet.") : t("Describe what needs to be done. CodeLocal will read the project, execute the task, and verify the result.")}</p>
               <div className={styles.suggestions}>
                 {suggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => setInput(t(suggestion))}>{t(suggestion)}</button>)}
               </div>

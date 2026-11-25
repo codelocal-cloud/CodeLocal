@@ -1277,7 +1277,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.history.len(), 2);
+        assert_eq!(
+            store
+                .chat_request_outcome(&user_id, tid, &rid)
+                .await
+                .unwrap()
+                .state,
+            "completed"
+        );
+        assert_eq!(
+            store
+                .chat_request_outcome(&user_id, tid, &rid2)
+                .await
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert_eq!(
+            store
+                .chat_request_outcome(&user_id, tid, &"f".repeat(64))
+                .await
+                .unwrap()
+                .state,
+            "unknown"
+        );
+        assert!(matches!(
+            store.chat_request_outcome(&guest_id, tid, &rid).await,
+            Err(crate::chat_threads::ThreadError::Missing)
+        ));
         store.release_chat_turn(&user_id, tid, &rid2).await.unwrap();
+        assert_eq!(
+            store
+                .chat_request_outcome(&user_id, tid, &rid2)
+                .await
+                .unwrap()
+                .state,
+            "not_saved"
+        );
+        let raw_request = "fixture-request-12345";
+        let rid3 = crate::chat_stream::request_id(&user_id, raw_request);
+        store
+            .reserve_chat_turn(&user_id, tid, &selection, &bind, &rid3)
+            .await
+            .unwrap();
+        store
+            .finish_chat_turn(&user_id, tid, &rid3, "second", "answer", true)
+            .await
+            .unwrap();
+        let outcome_url =
+            format!("/api/v1/dashboard/chat/request?threadId={tid}&requestId={raw_request}");
+        let response = app
+            .clone()
+            .oneshot(provider_request(
+                "GET",
+                &outcome_url,
+                &origin,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let outcome: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            outcome,
+            serde_json::json!({"state":"completed","reply":"answer","truncated":true})
+        );
+        let page = store
+            .chat_history_page(&user_id, tid, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.messages[0].content, "second");
+        let older = store
+            .chat_history_page(&user_id, tid, page.next_before, 1)
+            .await
+            .unwrap();
+        assert_eq!(older.messages[0].content, "hello");
+        assert!(older.next_before.is_none());
         assert!(
             store
                 .finish_chat_turn(&user_id, tid, &rid2, "late", "late", false)

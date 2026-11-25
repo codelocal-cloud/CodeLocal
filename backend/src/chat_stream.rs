@@ -58,11 +58,7 @@ pub struct ChatQuery {
 }
 impl ChatInput {
     fn valid(&self) -> bool {
-        (16..=96).contains(&self.request_id.len())
-            && self
-                .request_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        chat_threads::valid_request_id(&self.request_id)
             && model_router::Selection::parse(&self.model).is_some()
             && self.thread_id.as_deref().is_none_or(ai_providers::valid_id)
             && self.mode.as_deref().unwrap_or("ask") == "ask"
@@ -107,7 +103,7 @@ fn bounded_history(history: Vec<chat_threads::Message>, message_len: usize) -> V
         })
         .collect()
 }
-fn request_id(user: &str, id: &str) -> String {
+pub(crate) fn request_id(user: &str, id: &str) -> String {
     let canonical = serde_json::to_vec(&["beta-stateless-chat-v1", user, id]).expect("strings");
     hex::encode(Sha256::digest(canonical))
 }

@@ -86,34 +86,91 @@ impl AuthStore {
         let r=chat_db(c.query_opt("UPDATE codelocal_beta_chat_threads SET title=$3,updated_at=GREATEST(updated_at+1,$4) WHERE user_id=$1 AND id=$2 RETURNING id,title,model,created_at,updated_at",&[&user,&id,&title,&now_millis()]).await)?.ok_or(ThreadError::Missing)?;
         Ok(thread_row(&r))
     }
+    #[cfg(test)]
     pub(crate) async fn chat_history(
         &self,
         user: &str,
         id: &str,
     ) -> Result<Vec<ChatMessage>, ThreadError> {
+        Ok(self.chat_history_page(user, id, None, 25).await?.messages)
+    }
+    pub(crate) async fn chat_history_page(
+        &self,
+        user: &str,
+        id: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<crate::chat_threads::HistoryPage, ThreadError> {
+        if !(1..=25).contains(&limit) || before.is_some_and(|n| n <= 0) {
+            return Err(ThreadError::Storage);
+        }
         let c = chat_db(self.pool.get().await)?;
-        // One statement snapshot distinguishes an empty owned thread from a missing one.
-        let rows=chat_db(c.query("SELECT t.id,m.user_text,m.assistant_text FROM codelocal_beta_chat_threads t LEFT JOIN LATERAL (SELECT user_text,assistant_text,sequence FROM codelocal_beta_chat_turns WHERE user_id=t.user_id AND thread_id=t.id ORDER BY sequence DESC LIMIT 25) m ON true WHERE t.user_id=$1 AND t.id=$2 ORDER BY m.sequence DESC",&[&user,&id]).await)?;
+        let rows=chat_db(c.query("SELECT t.id,m.user_text,m.assistant_text,m.sequence FROM codelocal_beta_chat_threads t LEFT JOIN LATERAL (SELECT user_text,assistant_text,sequence FROM codelocal_beta_chat_turns WHERE user_id=t.user_id AND thread_id=t.id AND ($3::bigint IS NULL OR sequence<$3) ORDER BY sequence DESC LIMIT $4) m ON true WHERE t.user_id=$1 AND t.id=$2 ORDER BY m.sequence DESC",&[&user,&id,&before,&(limit+1)]).await)?;
         if rows.is_empty() {
             return Err(ThreadError::Missing);
         }
-        Ok(rows
+        let mut pairs: Vec<_> = rows
+            .into_iter()
+            .filter_map(|r| {
+                Some((
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .collect();
+        let more = pairs.len() > limit as usize;
+        pairs.truncate(limit as usize);
+        let next_before = if more {
+            pairs.last().map(|p| p.0)
+        } else {
+            None
+        };
+        let messages = pairs
             .into_iter()
             .rev()
-            .filter_map(|r| {
-                Some([
+            .flat_map(|(_, u, a)| {
+                [
                     ChatMessage {
                         role: "user",
-                        content: r.get::<_, Option<String>>(1)?,
+                        content: u,
                     },
                     ChatMessage {
                         role: "assistant",
-                        content: r.get::<_, Option<String>>(2)?,
+                        content: a,
                     },
-                ])
+                ]
             })
-            .flatten()
-            .collect())
+            .collect();
+        Ok(crate::chat_threads::HistoryPage {
+            messages,
+            next_before,
+            limit: limit * 2,
+        })
+    }
+    pub(crate) async fn chat_request_outcome(
+        &self,
+        user: &str,
+        id: &str,
+        request: &str,
+    ) -> Result<crate::chat_threads::RequestOutcome, ThreadError> {
+        let c = chat_db(self.pool.get().await)?;
+        let row=chat_db(c.query_opt("SELECT t.active_request,t.active_until,a.request_id,m.assistant_text,m.truncated FROM codelocal_beta_chat_threads t LEFT JOIN codelocal_beta_chat_attempts a ON a.user_id=t.user_id AND a.thread_id=t.id AND a.request_id=$3 LEFT JOIN codelocal_beta_chat_turns m ON m.user_id=t.user_id AND m.thread_id=t.id AND m.request_id=$3 WHERE t.user_id=$1 AND t.id=$2",&[&user,&id,&request]).await)?.ok_or(ThreadError::Missing)?;
+        let active: Option<String> = row.get(0);
+        let until: i64 = row.get(1);
+        let attempt: Option<String> = row.get(2);
+        let reply: Option<String> = row.get(3);
+        let truncated: Option<bool> = row.get(4);
+        let state = crate::chat_threads::request_state(
+            reply.is_some(),
+            active.as_deref() == Some(request) && until > now_millis(),
+            attempt.is_some(),
+        );
+        Ok(crate::chat_threads::RequestOutcome {
+            state,
+            reply,
+            truncated,
+        })
     }
     pub(crate) async fn remove_chat_thread(
         &self,
@@ -201,7 +258,7 @@ impl AuthStore {
         if attempts >= 10000 {
             return Err(ThreadError::Limit);
         }
-        if chat_db(tx.execute("INSERT INTO codelocal_beta_chat_attempts(user_id,request_id,created_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&user,&request,&now]).await)?!=1{return Err(ThreadError::Duplicate);}
+        if chat_db(tx.execute("INSERT INTO codelocal_beta_chat_attempts(user_id,request_id,created_at,thread_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&user,&request,&now,&id]).await)?!=1{return Err(ThreadError::Duplicate);}
         let rows=chat_db(tx.query("SELECT user_text,assistant_text FROM codelocal_beta_chat_turns WHERE user_id=$1 AND thread_id=$2 ORDER BY sequence DESC LIMIT 10",&[&user,&id]).await)?;
         chat_db(tx.execute("UPDATE codelocal_beta_chat_threads SET active_request=$3,active_until=$4 WHERE user_id=$1 AND id=$2",&[&user,&id,&request,&(now+LEASE_MS)]).await)?;
         chat_db(tx.commit().await)?;

@@ -165,6 +165,10 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
             "/api/v1/dashboard/chat/history",
             get(chat_threads::history).delete(chat_threads::clear),
         )
+        .route(
+            "/api/v1/dashboard/chat/request",
+            get(chat_threads::request_status),
+        )
         .route("/api/v1/dashboard/models", get(model_router::models))
         .route(
             "/api/v1/dashboard/chat",

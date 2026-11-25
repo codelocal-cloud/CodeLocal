@@ -89,6 +89,68 @@ pub struct Rename {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryQuery {
     thread_id: String,
+    before: Option<i64>,
+    limit: Option<u8>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RequestQuery {
+    thread_id: String,
+    request_id: String,
+}
+pub(crate) fn valid_request_id(id: &str) -> bool {
+    (16..=96).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoryPage {
+    pub messages: Vec<Message>,
+    pub next_before: Option<i64>,
+    pub limit: i64,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestOutcome {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+pub(crate) fn request_state(saved: bool, active: bool, attempted: bool) -> &'static str {
+    if saved {
+        "completed"
+    } else if active {
+        "active"
+    } else if attempted {
+        "not_saved"
+    } else {
+        "unknown"
+    }
+}
+pub async fn request_status(
+    State(c): State<AuthConfig>,
+    h: HeaderMap,
+    query: Result<Query<RequestQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let (s, u) = match account(&c, &h, false).await {
+        Ok(x) => x,
+        Err(r) => return *r,
+    };
+    let Ok(Query(q)) = query else {
+        return error(StatusCode::BAD_REQUEST, "invalid_chat_request");
+    };
+    if !valid_id(&q.thread_id) || !valid_request_id(&q.request_id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_chat_request");
+    }
+    let rid = crate::chat_stream::request_id(&u, &q.request_id);
+    match s.chat_request_outcome(&u, &q.thread_id, &rid).await {
+        Ok(o) => ai_providers::response(StatusCode::OK, json!(o)),
+        Err(e) => e.response(),
+    }
 }
 async fn account(
     config: &AuthConfig,
@@ -187,8 +249,12 @@ pub async fn history(
     if !valid_id(&q.thread_id) {
         return ThreadError::Missing.response();
     }
-    match s.chat_history(&u, &q.thread_id).await {
-        Ok(m) => ai_providers::response(StatusCode::OK, json!({"messages":m,"limit":50})),
+    let limit = i64::from(q.limit.unwrap_or(25));
+    if !(1..=25).contains(&limit) || q.before.is_some_and(|n| n <= 0) {
+        return error(StatusCode::BAD_REQUEST, "invalid_history_cursor");
+    }
+    match s.chat_history_page(&u, &q.thread_id, q.before, limit).await {
+        Ok(m) => ai_providers::response(StatusCode::OK, json!(m)),
         Err(e) => e.response(),
     }
 }
@@ -207,6 +273,9 @@ pub async fn clear(
     if !valid_id(&q.thread_id) {
         return ThreadError::Missing.response();
     }
+    if q.before.is_some() || q.limit.is_some() {
+        return error(StatusCode::BAD_REQUEST, "invalid_thread_request");
+    }
     match s.remove_chat_thread(&u, &q.thread_id, false).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => e.response(),
@@ -215,6 +284,17 @@ pub async fn clear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn request_state_never_claims_unsaved_completion() {
+        assert_eq!(request_state(true, false, true), "completed");
+        assert_eq!(request_state(false, true, true), "active");
+        assert_eq!(request_state(false, false, true), "not_saved");
+        assert_eq!(request_state(false, false, false), "unknown");
+        assert!(valid_request_id("fixture-request-12345"));
+        for bad in ["short", "unsafe/request/id", "request id with spaces"] {
+            assert!(!valid_request_id(bad));
+        }
+    }
     #[test]
     fn titles_are_bounded() {
         assert!(valid_title("Hội thoại mới"));
@@ -236,6 +316,10 @@ mod tests {
         let id = "a".repeat(32);
         for (method, path) in [
             ("GET", "/api/v1/dashboard/chat/threads".into()),
+            (
+                "GET",
+                format!("/api/v1/dashboard/chat/request?threadId={id}&requestId=abcdefghijklmnop"),
+            ),
             ("POST", "/api/v1/dashboard/chat/threads".into()),
             ("PATCH", format!("/api/v1/dashboard/chat/threads/{id}")),
             ("DELETE", format!("/api/v1/dashboard/chat/threads/{id}")),
