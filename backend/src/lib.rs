@@ -7,6 +7,7 @@ mod ai_providers;
 mod auth;
 mod auth_session;
 mod chat_stream;
+mod chat_threads;
 mod cloud_mcp;
 mod devices;
 // Verify request signatures before adding privileged native-runtime routes.
@@ -151,6 +152,18 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
         .route(
             "/api/v1/dashboard/ai/providers/{id}/test",
             axum::routing::post(ai_providers::test_connection),
+        )
+        .route(
+            "/api/v1/dashboard/chat/threads",
+            get(chat_threads::list).post(chat_threads::create),
+        )
+        .route(
+            "/api/v1/dashboard/chat/threads/{id}",
+            axum::routing::patch(chat_threads::rename).delete(chat_threads::delete),
+        )
+        .route(
+            "/api/v1/dashboard/chat/history",
+            get(chat_threads::history).delete(chat_threads::clear),
         )
         .route("/api/v1/dashboard/models", get(model_router::models))
         .route(

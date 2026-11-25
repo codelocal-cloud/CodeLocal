@@ -1,10 +1,9 @@
-//! Explicit, opt-in stateless BYOK text chat. Durable thread ownership and
-//! history are deliberately not emulated by this initial streaming slice.
+//! Explicit, opt-in BYOK text chat with optional owned durable threads.
 use crate::{
     ai_providers::{self, ProviderKey, Settings},
     auth::AuthConfig,
     auth_session::error,
-    model_router,
+    chat_threads, model_router,
     provider_stream::{Decoder, Item},
     provider_transport::{self, ProbeError},
     store::{AuthStore, ChatUsageEvent, now_millis},
@@ -65,21 +64,48 @@ impl ChatInput {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             && model_router::Selection::parse(&self.model).is_some()
-            && self.thread_id.is_none()
+            && self.thread_id.as_deref().is_none_or(ai_providers::valid_id)
             && self.mode.as_deref().unwrap_or("ask") == "ask"
-            && self.context_mode.as_deref().unwrap_or("off") == "off"
+            && matches!(
+                self.context_mode.as_deref().unwrap_or("off"),
+                "off" | "smart"
+            )
             && !self.message.trim().is_empty()
             && self.message.len() <= 8192
-            && self.history.len() <= 20
-            && self.history.len().is_multiple_of(2)
-            && self.history.iter().enumerate().all(|(i, m)| {
-                m.role == (if i % 2 == 0 { "user" } else { "assistant" })
-                    && !m.content.trim().is_empty()
-                    && m.content.len() <= 8192
-            })
-            && self.history.iter().map(|m| m.content.len()).sum::<usize>() + self.message.len()
-                <= MAX_INPUT
+            && self.history.len() <= 50
+            && (self.thread_id.is_some() || self.history.len() <= 20)
+            && (self.thread_id.is_some() || self.history.len().is_multiple_of(2))
+            && (self.thread_id.is_some()
+                || (self.history.iter().enumerate().all(|(i, m)| {
+                    m.role == (if i % 2 == 0 { "user" } else { "assistant" })
+                        && !m.content.trim().is_empty()
+                        && m.content.len() <= 8192
+                }) && self.history.iter().map(|m| m.content.len()).sum::<usize>()
+                    + self.message.len()
+                    <= MAX_INPUT))
     }
+}
+fn bounded_history(history: Vec<chat_threads::Message>, message_len: usize) -> Vec<Message> {
+    let mut remaining = MAX_INPUT.saturating_sub(message_len);
+    let mut pairs = Vec::new();
+    for pair in history.chunks_exact(2).rev() {
+        let bytes = pair[0].content.len() + pair[1].content.len();
+        if pair[0].role != "user" || pair[1].role != "assistant" || bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        pairs.push(pair);
+    }
+    pairs
+        .into_iter()
+        .rev()
+        .flat_map(|pair| {
+            pair.iter().map(|m| Message {
+                role: m.role.into(),
+                content: m.content.clone(),
+            })
+        })
+        .collect()
 }
 fn request_id(user: &str, id: &str) -> String {
     let canonical = serde_json::to_vec(&["beta-stateless-chat-v1", user, id]).expect("strings");
@@ -130,6 +156,9 @@ struct StreamState {
     model: String,
     protocol: String,
     event_id: String,
+    thread_id: Option<String>,
+    user_text: String,
+    assistant_text: String,
     _permit: SemaphorePermit<'static>,
 }
 async fn read_item(
@@ -153,14 +182,42 @@ async fn read_item(
 }
 async fn next_event(mut state: StreamState) -> (Event, Option<StreamState>) {
     match read_item(&mut state.response, &mut state.decoder, IDLE_TIMEOUT).await {
-        Ok(Item::Delta(text)) => (event("delta", json!({"delta":text})), Some(state)),
+        Ok(Item::Delta(text)) => {
+            state.assistant_text.push_str(&text);
+            (event("delta", json!({"delta":text})), Some(state))
+        }
         Ok(Item::Done) => {
+            if let Some(id) = &state.thread_id
+                && let Err(e) = state
+                    .store
+                    .finish_chat_turn(
+                        &state.user,
+                        id,
+                        &state.event_id,
+                        &state.user_text,
+                        &state.assistant_text,
+                        state.decoder.truncated(),
+                    )
+                    .await
+            {
+                let _ = state
+                    .store
+                    .release_chat_turn(&state.user, id, &state.event_id)
+                    .await;
+                return (
+                    sse_error(match e {
+                        chat_threads::ThreadError::Busy => "thread_lease_expired",
+                        _ => "chat_persistence_failed",
+                    }),
+                    None,
+                );
+            }
             let usage = state.decoder.usage();
             let recorded = if let Some(u) = usage {
                 let e = ChatUsageEvent {
                     event_id: &state.event_id,
                     user_id: &state.user,
-                    thread_id: "",
+                    thread_id: state.thread_id.as_deref().unwrap_or(""),
                     model: &state.model,
                     protocol: &state.protocol,
                     input_tokens: u.input,
@@ -179,12 +236,20 @@ async fn next_event(mut state: StreamState) -> (Event, Option<StreamState>) {
             (
                 event(
                     "done",
-                    json!({"usageRecorded":recorded,"persistent":false,"tool_calls":[],"truncated":state.decoder.truncated()}),
+                    json!({"usageRecorded":recorded,"persistent":state.thread_id.is_some(),"threadId":state.thread_id,"tool_calls":[],"truncated":state.decoder.truncated()}),
                 ),
                 None,
             )
         }
-        Err(code) => (sse_error(code), None),
+        Err(code) => {
+            if let Some(id) = &state.thread_id {
+                let _ = state
+                    .store
+                    .release_chat_turn(&state.user, id, &state.event_id)
+                    .await;
+            }
+            (sse_error(code), None)
+        }
     }
 }
 pub async fn chat(
@@ -197,7 +262,7 @@ pub async fn chat(
         Ok(a) => a,
         Err(r) => return *r,
     };
-    let (Ok(Query(query)), Ok(Json(input))) = (query, body) else {
+    let (Ok(Query(query)), Ok(Json(mut input))) = (query, body) else {
         return error(StatusCode::BAD_REQUEST, "invalid_chat_request");
     };
     if query.stream != Some(1)
@@ -206,7 +271,7 @@ pub async fn chat(
             .get("x-codelocal-request-id")
             .is_some_and(|h| h.to_str().ok() != Some(input.request_id.as_str()))
     {
-        return error(StatusCode::BAD_REQUEST, "stateless_text_ask_stream_only");
+        return error(StatusCode::BAD_REQUEST, "general_text_ask_stream_only");
     }
     if std::env::var("CODELOCAL_BETA_CHAT_STREAM").as_deref() != Ok("1") {
         return error(StatusCode::SERVICE_UNAVAILABLE, "beta_chat_stream_disabled");
@@ -242,11 +307,7 @@ pub async fn chat(
             "provider_credential_unavailable",
         );
     };
-    let (request_headers, request_body) = match request_body(s, &route.model, secret, &input) {
-        Ok(p) => p,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e.code()),
-    };
-    drop(plain);
+
     for (scope, subject, limit) in [
         ("beta-chat-account", user.as_str(), 10),
         ("beta-chat-global", "all", 60),
@@ -284,6 +345,34 @@ pub async fn chat(
         Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_GATEWAY, e.code()),
     };
+    // Reserve only after network policy validation; ignore all client history
+    // for durable threads. Select a contiguous suffix of complete server turns.
+    if let Some(id) = &input.thread_id {
+        let reserved = match store
+            .reserve_chat_turn(
+                &user,
+                id,
+                &input.model,
+                &chat_threads::binding(s),
+                &event_id,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return e.response(),
+        };
+        input.history = bounded_history(reserved.history, input.message.len());
+    }
+    let (request_headers, request_body) = match request_body(s, &route.model, secret, &input) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(id) = &input.thread_id {
+                let _ = store.release_chat_turn(&user, id, &event_id).await;
+            }
+            return error(StatusCode::BAD_REQUEST, e.code());
+        }
+    };
+    drop(plain);
     let response = match tokio::time::timeout(
         IDLE_TIMEOUT,
         client
@@ -296,14 +385,25 @@ pub async fn chat(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
+            if let Some(id) = &input.thread_id {
+                let _ = store.release_chat_turn(&user, id, &event_id).await;
+            }
             return error(
                 StatusCode::BAD_GATEWAY,
                 provider_transport::transport_error(e).code(),
             );
         }
-        Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "provider_timeout"),
+        Err(_) => {
+            if let Some(id) = &input.thread_id {
+                let _ = store.release_chat_turn(&user, id, &event_id).await;
+            }
+            return error(StatusCode::GATEWAY_TIMEOUT, "provider_timeout");
+        }
     };
     if !response.status().is_success() {
+        if let Some(id) = &input.thread_id {
+            let _ = store.release_chat_turn(&user, id, &event_id).await;
+        }
         return error(StatusCode::BAD_GATEWAY, "provider_upstream_rejected");
     }
     if !response
@@ -316,6 +416,9 @@ pub async fn chat(
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
         })
     {
+        if let Some(id) = &input.thread_id {
+            let _ = store.release_chat_turn(&user, id, &event_id).await;
+        }
         return error(StatusCode::BAD_GATEWAY, "provider_invalid_stream");
     }
     let state = StreamState {
@@ -326,6 +429,9 @@ pub async fn chat(
         model: route.model,
         protocol: s.protocol.clone(),
         event_id,
+        thread_id: input.thread_id,
+        user_text: input.message,
+        assistant_text: String::new(),
         _permit: permit,
     };
     // Pull-based stream owns response and permit: dropping downstream drops
@@ -370,6 +476,8 @@ mod tests {
         assert!(!i.valid());
         i = input();
         i.context_mode = Some("smart".into());
+        assert!(i.valid());
+        i.context_mode = Some("aggressive".into());
         assert!(!i.valid());
         i = input();
         i.history[0].role = "system".into();
@@ -381,6 +489,30 @@ mod tests {
             request_id("user", "same-id"),
             request_id("guest", "same-id")
         );
+    }
+    #[test]
+    fn server_history_keeps_contiguous_complete_recent_pairs() {
+        let pair = |s: &str| {
+            [
+                chat_threads::Message {
+                    role: "user",
+                    content: s.into(),
+                },
+                chat_threads::Message {
+                    role: "assistant",
+                    content: s.into(),
+                },
+            ]
+        };
+        let mut history = Vec::from(pair(&"x".repeat(MAX_INPUT)));
+        history.extend(pair("recent"));
+        let result = bounded_history(history, 8192);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].content, "recent");
+        let mut i = input();
+        i.thread_id = Some("a".repeat(32));
+        i.history[0].content = "forged client history".into();
+        assert!(i.valid());
     }
     #[test]
     fn request_contains_only_selected_model_and_text() {

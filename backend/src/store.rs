@@ -465,6 +465,7 @@ include!("store_runtime_secrets.rs");
 include!("store_oauth.rs");
 include!("store_knowledge.rs");
 include!("store_ai_providers.rs");
+include!("store_chat_threads.rs");
 
 #[cfg(test)]
 mod tests {
@@ -1167,6 +1168,160 @@ mod tests {
             .unwrap();
         assert_eq!(route.model, "vendor/second:free");
         assert_eq!(route.snapshot.provider.id, pid);
+        // Real-store thread lifecycle and atomic completed-turn persistence.
+        let thread_path = "/api/v1/dashboard/chat/threads";
+        let created = app
+            .clone()
+            .oneshot(provider_request(
+                "POST",
+                thread_path,
+                &origin,
+                serde_json::json!({"model":selection,"workspaceKey":""}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let t: serde_json::Value =
+            serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let tid = t["thread"]["id"].as_str().unwrap();
+        let thread_url = format!("{thread_path}/{tid}");
+        let history_url = format!("/api/v1/dashboard/chat/history?threadId={tid}");
+        assert_eq!(t["thread"]["model"], selection);
+        assert!(store.chat_threads(&guest_id).await.unwrap().is_empty());
+        assert!(matches!(
+            store.chat_history(&guest_id, tid).await,
+            Err(crate::chat_threads::ThreadError::Missing)
+        ));
+        assert!(matches!(
+            store.rename_chat_thread(&guest_id, tid, "Forbidden").await,
+            Err(crate::chat_threads::ThreadError::Missing)
+        ));
+        let renamed = app
+            .clone()
+            .oneshot(provider_request(
+                "PATCH",
+                &thread_url,
+                &origin,
+                serde_json::json!({"title":"Fixture conversation"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(renamed.status(), StatusCode::OK);
+        let bind = crate::chat_threads::binding(&route.snapshot.provider.settings);
+        let rid = "c".repeat(64);
+        assert!(matches!(
+            store
+                .reserve_chat_turn(&guest_id, tid, &selection, &bind, &rid)
+                .await,
+            Err(crate::chat_threads::ThreadError::Missing)
+        ));
+        assert!(matches!(
+            store
+                .reserve_chat_turn(&user_id, tid, &selection, &"f".repeat(64), &rid)
+                .await,
+            Err(crate::chat_threads::ThreadError::RouteChanged)
+        ));
+        let reserved = store
+            .reserve_chat_turn(&user_id, tid, &selection, &bind, &rid)
+            .await
+            .unwrap();
+        assert!(reserved.history.is_empty());
+        assert!(matches!(
+            store
+                .reserve_chat_turn(&user_id, tid, &selection, &bind, &"d".repeat(64))
+                .await,
+            Err(crate::chat_threads::ThreadError::Busy)
+        ));
+        assert!(matches!(
+            store.remove_chat_thread(&user_id, tid, false).await,
+            Err(crate::chat_threads::ThreadError::Busy)
+        ));
+        assert!(
+            store
+                .finish_chat_turn(&user_id, tid, &"d".repeat(64), "wrong", "wrong", false)
+                .await
+                .is_err()
+        );
+        store
+            .finish_chat_turn(&user_id, tid, &rid, "hello", "reply", false)
+            .await
+            .unwrap();
+        let history = app
+            .clone()
+            .oneshot(provider_request(
+                "GET",
+                &history_url,
+                &origin,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(history.status(), StatusCode::OK);
+        let h: serde_json::Value =
+            serde_json::from_slice(&history.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            h["messages"],
+            serde_json::json!([{"role":"user","content":"hello"},{"role":"assistant","content":"reply"}])
+        );
+        assert!(matches!(
+            store
+                .reserve_chat_turn(&user_id, tid, &selection, &bind, &rid)
+                .await,
+            Err(crate::chat_threads::ThreadError::Duplicate)
+        ));
+        let rid2 = "d".repeat(64);
+        let next = store
+            .reserve_chat_turn(&user_id, tid, &selection, &bind, &rid2)
+            .await
+            .unwrap();
+        assert_eq!(next.history.len(), 2);
+        store.release_chat_turn(&user_id, tid, &rid2).await.unwrap();
+        assert!(
+            store
+                .finish_chat_turn(&user_id, tid, &rid2, "late", "late", false)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(provider_request(
+                    "DELETE",
+                    &history_url,
+                    &origin,
+                    serde_json::Value::Null
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(store.chat_history(&user_id, tid).await.unwrap().is_empty());
+        assert!(matches!(
+            store
+                .reserve_chat_turn(&user_id, tid, &selection, &bind, &rid)
+                .await,
+            Err(crate::chat_threads::ThreadError::Duplicate)
+        ));
+        assert_eq!(
+            app.clone()
+                .oneshot(provider_request(
+                    "DELETE",
+                    &thread_url,
+                    &origin,
+                    serde_json::Value::Null
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(matches!(
+            store.chat_history(&user_id, tid).await,
+            Err(crate::chat_threads::ThreadError::Missing)
+        ));
+        assert!(store.chat_threads(&user_id).await.unwrap().is_empty());
         assert!(matches!(
             crate::model_router::resolve(&store, &guest_id, &selection).await,
             Err(crate::model_router::RouteError::NotFound)
