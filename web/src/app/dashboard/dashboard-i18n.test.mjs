@@ -47,6 +47,13 @@ const shot = {
   createdAt: 1788912000000,
 };
 let sharesState = { kind: "ready", value: { shares: [shot] } };
+const monitorFixture = {
+  coverage: "explicit_historical_device_reports", liveProcessStatus: false, taskVerified: false, currentTreeVerified: false, remoteExecutionAvailable: false,
+  items: [{ deviceId: "d1", workspaceId: "w1", workspaceName: "Project 原文", publishedAt: 1788912000000,
+    snapshot: { version: 1, agent: { state: "interrupted_or_unknown", required: 3, completed: 1, passed: 1, attempt: 1 },
+      verification: { state: "passed", required: 2, completed: 2, passed: 2, attempt: 1 } } }]
+};
+let monitorState = { kind: "ready", value: monitorFixture };
 const post = {
   id: "p1", title: "Overview", slug: "overview", excerpt: "原文 giữ nguyên",
   category: "Public", tags: ["नमस्ते"], status: "published", visibility: "public",
@@ -120,6 +127,7 @@ function load(path) {
           : endpoint === "/api/v1/blog/series" ? seriesState
           : endpoint === "/api/v1/blog/posts/p1" ? postState
           : endpoint === "/api/v1/blog/series/s1" ? singleSeriesState
+          : endpoint === "/api/v1/dashboard/agent/status" ? monitorState
           : endpoint === "/api/v1/shots" ? sharesState : { kind: "ready", value: endpoint === "/api/v1/workspaces" ? { items: [workspace] } : endpoint === "/api/v1/knowledge/health" ? health : graph },
       }),
     };
@@ -145,6 +153,16 @@ const { KnowledgeGraphView } = load("./knowledge/knowledge-graph-view.tsx");
 const { LiveCodeGraph } = load("./code-graph/code-graph-live.tsx");
 const { NeuralGraphStage } = load("./neural-graph-stage.tsx");
 const { LiveKnowledgeHealth } = load("./knowledge/knowledge-health-live.tsx");
+const { LiveAgentMonitor } = load("./workspaces/agent-monitor-live.tsx");
+const { isAgentMonitorResource } = load("../../lib/contracts/agent-monitor.ts");
+assert.ok(isAgentMonitorResource(monitorFixture));
+assert.ok(isAgentMonitorResource({...monitorFixture, items: []}));
+for (const changed of [
+  {...monitorFixture, liveProcessStatus: true},
+  {...monitorFixture, items: [...monitorFixture.items, ...monitorFixture.items]},
+  {...monitorFixture, items: [{...monitorFixture.items[0], publishedAt: -1}]},
+  {...monitorFixture, items: [{...monitorFixture.items[0], snapshot: {...monitorFixture.items[0].snapshot, agent: {state: "passed", required: 3, completed: 2, passed: 2, attempt: 1}}}]},
+]) assert.equal(isAgentMonitorResource(changed), false);
 const { ShotsHub } = load("./shots/shots-hub.tsx");
 const { BlogsHub } = load("./blogs/blogs-hub.tsx");
 const { BlogEditor } = load("./blogs/blog-editor.tsx");
@@ -176,6 +194,21 @@ for (locale of ["en", "vi", "zh-Hans", "hi"]) {
   visible(live, workspace.deviceName);
   assert.ok(!live.includes(">Live<"));
   visible(render(NeuralGraphStage, { nodes: [], edges: [], ariaLabel: "Graph" }), t("No graph data"));
+  monitorState = { kind: "ready", value: monitorFixture };
+  const monitoring = render(LiveAgentMonitor);
+  visible(monitoring, t("Agent monitoring"));
+  visible(monitoring, t("Interrupted or unknown"));
+  visible(monitoring, t("Historical checks passed"));
+  visible(monitoring, t("Published historical snapshots only. Not live progress or current-tree verification."));
+  visible(monitoring, "Project 原文");
+  monitorState = { kind: "ready", value: {...monitorFixture, items: []} };
+  visible(render(LiveAgentMonitor), t("No published agent status"));
+  monitorState = { kind: "loading" };
+  assert.ok(!render(LiveAgentMonitor).includes("Project 原文"));
+  monitorState = { kind: "error", message: "offline" };
+  assert.ok(!render(LiveAgentMonitor).includes("Project 原文"));
+  monitorState = { kind: "unauthenticated" };
+  assert.ok(!render(LiveAgentMonitor).includes("Project 原文"));
   const healthHTML = render(LiveKnowledgeHealth);
   visible(healthHTML, t("Health & controls"));
   visible(healthHTML, t("Degraded"));

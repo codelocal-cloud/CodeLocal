@@ -2,6 +2,20 @@ import type { Locale } from "./locale";
 
 // English keys are also the fallback copy. Values follow vi, zh-Hans, hi.
 export const messages = {
+  "Agent monitoring": ["Theo dõi Agent", "智能体监控", "एजेंट निगरानी"],
+  "Published historical snapshots only. Not live progress or current-tree verification.": ["Chỉ hiển thị bản ghi lịch sử đã đồng bộ, không phải tiến độ trực tiếp hay xác minh mã hiện tại.", "仅显示已发布的历史快照，不代表实时进度或当前代码树验证。", "केवल प्रकाशित ऐतिहासिक स्नैपशॉट। लाइव प्रगति या वर्तमान कोड ट्री का सत्यापन नहीं।"],
+  "No published agent status": ["Chưa đồng bộ trạng thái Agent", "尚未发布智能体状态", "एजेंट की स्थिति अभी प्रकाशित नहीं है"],
+  "Publish a snapshot explicitly from your paired CLI:": ["Chủ động đồng bộ bản ghi từ CLI đã ghép đôi:", "从已配对的 CLI 手动发布快照：", "जोड़े गए CLI से स्नैपशॉट स्पष्ट रूप से प्रकाशित करें:"],
+  "No saved checkpoint": ["Chưa có checkpoint", "无已保存的检查点", "कोई सहेजा गया चेकपॉइंट नहीं"],
+  "Interrupted or unknown": ["Gián đoạn hoặc chưa rõ", "已中断或未知", "बाधित या अज्ञात"],
+  "Historical checks passed": ["Kiểm tra trước đó đã đạt", "历史检查通过", "ऐतिहासिक जाँच सफल"],
+  "Verification runner error": ["Lỗi trình xác minh", "验证运行器错误", "सत्यापन रनर त्रुटि"],
+  "{label}: passed checks": ["{label}: kiểm tra đã đạt", "{label}：已通过的检查", "{label}: सफल जाँच"],
+  "{passed}/{required} passed · {completed} recorded": ["{passed}/{required} đạt · {completed} đã ghi nhận", "{passed}/{required} 通过 · {completed} 已记录", "{passed}/{required} सफल · {completed} दर्ज"],
+  "Attempt {count}": ["Lần thử {count}", "第 {count} 次尝试", "प्रयास {count}"],
+  "Published {time}": ["Đồng bộ {time}", "发布于 {time}", "{time} को प्रकाशित"],
+  "Agent checkpoint": ["Checkpoint Agent", "智能体检查点", "एजेंट चेकपॉइंट"],
+  "Verification checkpoint": ["Checkpoint xác minh", "验证检查点", "सत्यापन चेकपॉइंट"],
   "Language": ["Ngôn ngữ", "语言", "भाषा"],
   "Chat": ["Trò chuyện", "聊天", "चैट"],
   "Context optimization": ["Tối ưu ngữ cảnh", "上下文优化", "संदर्भ अनुकूलन"],

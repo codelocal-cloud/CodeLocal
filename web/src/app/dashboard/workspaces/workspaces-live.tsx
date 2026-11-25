@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { LiveAgentMonitor } from "./agent-monitor-live";
 import { isAccountResource } from "@/lib/contracts/account";
 import { isDevicesResource, isWorkspacesResource, type WorkspacesResource } from "@/lib/contracts/resources";
 import { DashboardListControls, dashboardPageSize } from "../dashboard-list-controls";
@@ -190,6 +191,8 @@ export function LiveWorkspaces() {
           </div>
         )}
       </div>
+
+      <LiveAgentMonitor />
 
       <div className={styles.workspaceGroup}>
         <div className={styles.workspaceGroupHead}>

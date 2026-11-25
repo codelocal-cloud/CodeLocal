@@ -1,0 +1,9 @@
+.card { min-width: 0; display: grid; align-content: start; gap: 9px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.card h3 { margin: 0; font-size: 15px; font-weight: 620; color: var(--text); overflow-wrap: anywhere; }
+.card small { color: var(--text-tertiary); font-size: 12px; overflow-wrap: anywhere; }
+.identity { font-family: var(--font-geist-mono), monospace; }
+.counts { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; }
+.countHeading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 5px 10px; font-size: 12px; }
+.countHeading strong { color: var(--text); font-weight: 600; }
+.countHeading span { color: var(--text-tertiary); }
+.counts progress { width: 100%; height: 6px; accent-color: var(--accent); }
