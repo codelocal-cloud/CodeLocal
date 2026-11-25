@@ -17,6 +17,7 @@ mod knowledge_dashboard;
 #[cfg(test)]
 mod knowledge_e2e;
 mod mailer;
+mod model_router;
 mod oauth;
 mod overview;
 mod pair;
@@ -149,6 +150,7 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
             "/api/v1/dashboard/ai/providers/{id}/test",
             axum::routing::post(ai_providers::test_connection),
         )
+        .route("/api/v1/dashboard/models", get(model_router::models))
         .route("/api/v1/dashboard/overview", get(overview::overview))
         .route("/api/v1/workspaces", get(workspaces::catalog))
         .route("/api/v1/knowledge/graph", get(knowledge_dashboard::graph))

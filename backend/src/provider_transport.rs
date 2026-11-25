@@ -89,8 +89,10 @@ fn endpoint(s: &Settings) -> Result<url::Url, ProbeError> {
     };
     url::Url::parse(&format!("{}{suffix}", s.base_url)).map_err(|_| ProbeError::NetworkPolicy)
 }
-fn request_parts(s: &Settings, key: &str) -> Result<(HeaderMap, Value), ProbeError> {
-    let model = s.models.first().ok_or(ProbeError::Response)?;
+fn request_parts(s: &Settings, model: &str, key: &str) -> Result<(HeaderMap, Value), ProbeError> {
+    if !s.enabled || !s.models.iter().any(|m| m == model) {
+        return Err(ProbeError::NetworkPolicy);
+    }
     let mut h = HeaderMap::new();
     let mut secret = if s.protocol == "anthropic_messages" {
         HeaderValue::from_str(key)
@@ -186,8 +188,9 @@ async fn read_response(mut response: reqwest::Response, protocol: &str) -> Resul
     }
     Ok(())
 }
-pub(crate) async fn probe(s: &Settings, key: &str) -> Result<(), ProbeError> {
+pub(crate) async fn probe(s: &Settings, model: &str, key: &str) -> Result<(), ProbeError> {
     let url = endpoint(s)?;
+    let (headers, body) = request_parts(s, model, key)?;
     let host = url.host_str().ok_or(ProbeError::NetworkPolicy)?.to_owned();
     // Absolute DNS name avoids resolver search suffixes. Override the exact
     // hostname in reqwest so a second lookup cannot change the destination.
@@ -209,7 +212,6 @@ pub(crate) async fn probe(s: &Settings, key: &str) -> Result<(), ProbeError> {
         .pool_max_idle_per_host(0)
         .build()
         .map_err(transport_error)?;
-    let (headers, body) = request_parts(s, key)?;
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let response = client
             .post(url)
@@ -287,9 +289,22 @@ mod tests {
         let mut s = settings("chat_completions");
         s.base_url = "https://127.0.0.1".into();
         assert_eq!(
-            probe(&s, "fixture-key").await,
+            probe(&s, "vendor/model", "fixture-key").await,
             Err(ProbeError::NetworkPolicy)
         );
+    }
+    #[test]
+    fn selected_model_is_exact_and_never_falls_back() {
+        for protocol in ["chat_completions", "responses", "anthropic_messages"] {
+            let mut s = settings(protocol);
+            s.models.push("vendor/second:free".into());
+            let (_, body) = request_parts(&s, "vendor/second:free", "fixture-key").unwrap();
+            assert_eq!(body["model"], "vendor/second:free");
+            assert!(request_parts(&s, "vendor/missing", "fixture-key").is_err());
+            assert!(request_parts(&s, "auto", "fixture-key").is_err());
+            s.enabled = false;
+            assert!(request_parts(&s, "vendor/second:free", "fixture-key").is_err());
+        }
     }
     #[test]
     fn public_address_policy_rejects_mixed_and_special_ranges() {
@@ -352,7 +367,7 @@ mod tests {
         ] {
             let s = settings(protocol);
             assert_eq!(endpoint(&s).unwrap().path(), format!("/v1{suffix}"));
-            let (h, body) = request_parts(&s, "fixture-key").unwrap();
+            let (h, body) = request_parts(&s, "vendor/model", "fixture-key").unwrap();
             assert_eq!(body["model"], "vendor/model");
             assert_eq!(body["stream"], false);
             let name = if protocol == "anthropic_messages" {

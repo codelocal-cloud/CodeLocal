@@ -1112,7 +1112,7 @@ mod tests {
                     .body(Body::from(payload.to_string()))
                     .unwrap()
             };
-        let payload = serde_json::json!({"name":"Fixture Provider","baseUrl":"https://api.example.com/v1","protocol":"chat_completions","models":["vendor/model"],"modelLabels":{"vendor/model":"Fixture model"},"apiKey":"only-beta-test-provider-key","enabled":true});
+        let payload = serde_json::json!({"name":"Fixture Provider","baseUrl":"https://api.example.com/v1","protocol":"chat_completions","models":["vendor/model","vendor/second:free"],"modelLabels":{"vendor/model":"Fixture model"},"apiKey":"only-beta-test-provider-key","enabled":true});
         let denied = app
             .clone()
             .oneshot(provider_request(
@@ -1136,6 +1136,71 @@ mod tests {
         assert!(!p.to_string().contains("only-beta-test-provider-key"));
         let pid = p["provider"]["id"].as_str().unwrap();
         let path = format!("{provider_path}/{pid}");
+        let selection = format!("byo:{pid}:vendor/second:free");
+        let catalog_request = || {
+            provider_request(
+                "GET",
+                "/api/v1/dashboard/models",
+                &origin,
+                serde_json::Value::Null,
+            )
+        };
+        let model_catalog = app.clone().oneshot(catalog_request()).await.unwrap();
+        assert_eq!(model_catalog.status(), StatusCode::OK);
+        let catalog: serde_json::Value = serde_json::from_slice(
+            &model_catalog
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog["models"],
+            serde_json::json!([format!("byo:{pid}:vendor/model"), selection])
+        );
+        assert_eq!(catalog["model_options"][0]["label"], "Fixture model");
+        assert_eq!(catalog["chatAvailable"], false);
+        let route = crate::model_router::resolve(&store, &user_id, &selection)
+            .await
+            .unwrap();
+        assert_eq!(route.model, "vendor/second:free");
+        assert_eq!(route.snapshot.provider.id, pid);
+        assert!(matches!(
+            crate::model_router::resolve(&store, &guest_id, &selection).await,
+            Err(crate::model_router::RouteError::NotFound)
+        ));
+        assert!(matches!(
+            crate::model_router::resolve(&store, &user_id, &format!("byo:{pid}:missing")).await,
+            Err(crate::model_router::RouteError::UnknownModel)
+        ));
+        assert_eq!(
+            app.clone()
+                .oneshot(provider_request(
+                    "POST",
+                    &format!("{path}/test?model=byo:{}:vendor/model", "b".repeat(32)),
+                    &origin,
+                    serde_json::Value::Null
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(provider_request(
+                    "POST",
+                    &format!("{path}/test?model=byo:{pid}:missing"),
+                    &origin,
+                    serde_json::Value::Null
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         let client = store.pool.get().await.unwrap();
         let row=client.query_one("SELECT nonce,ciphertext FROM codelocal_beta_ai_providers WHERE user_id=$1 AND id=$2",&[&user_id,&pid]).await.unwrap();
         let nonce: Vec<u8> = row.get(0);
@@ -1235,6 +1300,21 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&list.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(value["providers"][0]["enabled"], false);
+        let disabled_catalog = app.clone().oneshot(catalog_request()).await.unwrap();
+        let disabled_catalog: serde_json::Value = serde_json::from_slice(
+            &disabled_catalog
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(disabled_catalog["models"], serde_json::json!([]));
+        assert!(matches!(
+            crate::model_router::resolve(&store, &user_id, &selection).await,
+            Err(crate::model_router::RouteError::Disabled)
+        ));
         assert!(!value.to_string().contains("ciphertext"));
         assert!(!value.to_string().contains("only-beta-test-provider-key"));
         let client = store.pool.get().await.unwrap();

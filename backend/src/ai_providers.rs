@@ -283,7 +283,7 @@ pub(crate) fn same_origin(headers: &HeaderMap, expected: &str) -> bool {
             .is_some_and(|v| v == "same-origin"),
     }
 }
-async fn account(
+pub(crate) async fn account(
     config: &AuthConfig,
     headers: &HeaderMap,
     mutation: bool,
@@ -312,7 +312,7 @@ async fn account(
     }
     Ok((store.clone(), user.id))
 }
-fn response(status: StatusCode, value: Value) -> Response {
+pub(crate) fn response(status: StatusCode, value: Value) -> Response {
     let mut r = (status, Json(value)).into_response();
     r.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -411,11 +411,17 @@ pub async fn delete(
         Err(_) => store_error(),
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeQuery {
+    model: Option<String>,
+}
 /// Explicit account-owned, bounded network probe. No provider output is returned.
 pub async fn test_connection(
     State(config): State<AuthConfig>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    query: Result<axum::extract::Query<ProbeQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let (store, user) = match account(&config, &headers, true).await {
         Ok(a) => a,
@@ -424,14 +430,23 @@ pub async fn test_connection(
     if !valid_id(&id) {
         return error(StatusCode::NOT_FOUND, "provider_not_found");
     }
-    let snapshot = match store.ai_provider_probe_snapshot(&user, &id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "provider_not_found"),
-        Err(_) => return store_error(),
+    let Ok(axum::extract::Query(query)) = query else {
+        return error(StatusCode::BAD_REQUEST, "invalid_model_selection");
     };
-    if !snapshot.provider.settings.enabled {
-        return error(StatusCode::CONFLICT, "provider_disabled");
-    }
+    let resolved = match query.model {
+        Some(raw) => {
+            if crate::model_router::Selection::parse(&raw).is_none_or(|s| s.provider_id != id) {
+                return error(StatusCode::BAD_REQUEST, "invalid_model_selection");
+            }
+            crate::model_router::resolve(&store, &user, &raw).await
+        }
+        None => crate::model_router::default_probe_route(&store, &user, &id).await,
+    };
+    let route = match resolved {
+        Ok(r) => r,
+        Err(e) => return e.response(),
+    };
+    let snapshot = route.snapshot;
     if std::env::var("CODELOCAL_BETA_PROVIDER_PROBES").as_deref() != Ok("1") {
         return response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -481,7 +496,9 @@ pub async fn test_connection(
     };
     // A later concurrent update or delete cannot attach this result to a
     // different configuration. Already-started requests cannot be recalled.
-    let result = crate::provider_transport::probe(&snapshot.provider.settings, credential).await;
+    let result =
+        crate::provider_transport::probe(&snapshot.provider.settings, &route.model, credential)
+            .await;
     drop(plaintext);
     let (status, message) = match result {
         Ok(()) => ("ok", "Provider returned a valid assistant response."),
@@ -498,7 +515,7 @@ pub async fn test_connection(
     if result.is_ok() {
         response(
             StatusCode::OK,
-            json!({"ok":true,"provider":Provider{last_test_status:status.into(),last_test_message:message.into(),..snapshot.provider}}),
+            json!({"ok":true,"testedModel":route.model,"provider":Provider{last_test_status:status.into(),last_test_message:message.into(),..snapshot.provider}}),
         )
     } else {
         response(StatusCode::BAD_GATEWAY, json!({"ok":false,"error":message}))
