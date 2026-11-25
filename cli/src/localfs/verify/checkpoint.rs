@@ -548,6 +548,53 @@ mod tests {
     }
 
     #[test]
+    fn mcp_agent_overview_is_read_only_and_exactly_approved() {
+        use crate::{approvals::ApprovalStore, mcp::dispatch_with_approvals};
+        let (_t, reg, r) = fixture();
+        let d = reader_dir(&r).unwrap();
+        write(&d, &interrupted(&r)).unwrap();
+        let approvals = ApprovalStore::new(reg.state_dir());
+        let session = "a".repeat(32);
+        let mut req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"codelocal_agent_overview","arguments":{"workspaceId":r.workspace_id}}});
+        let call = |q: &Value, s: &str| dispatch_with_approvals(q, &reg, &approvals, s).unwrap();
+        let pending = call(&req, &session);
+        let data: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(data["executionStarted"], false);
+        let ticket = data["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        req["params"]["approvalId"] = json!(ticket);
+        let mut wrong = req.clone();
+        wrong["params"]["name"] = json!("codelocal_verification_status");
+        assert_eq!(call(&wrong, &session)["result"]["isError"], true);
+        let mut extra = req.clone();
+        extra["params"]["arguments"]["action"] = json!("execute");
+        assert_eq!(call(&extra, &session)["result"]["isError"], true);
+        assert_eq!(call(&req, &"b".repeat(32))["result"]["isError"], true);
+        let before = fs::read(d.join(FILE)).unwrap();
+        let res = call(&req, &session);
+        let data: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        assert_eq!(data, r.agent_overview().unwrap());
+        assert_eq!(data["verification"]["state"], "interrupted_or_unknown");
+        assert_eq!(data["executionStarted"], false);
+        assert_eq!(fs::read(d.join(FILE)).unwrap(), before);
+        assert_eq!(call(&req, &session)["result"]["isError"], true);
+        req["params"].as_object_mut().unwrap().remove("approvalId");
+        let pending = call(&req, &session);
+        let data: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let ticket = data["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        req["params"]["approvalId"] = json!(ticket);
+        assert!(reg.revoke(r.workspace_id()).unwrap());
+        assert_eq!(call(&req, &session)["result"]["isError"], true);
+    }
+
+    #[test]
     fn corrupted_and_linked_checkpoint_fails_closed() {
         use std::os::unix::fs::symlink;
         let (t, reg, r) = fixture();

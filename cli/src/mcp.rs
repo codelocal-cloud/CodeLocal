@@ -134,6 +134,12 @@ fn catalog(semantic: bool) -> Value {
             "annotations":{"readOnlyHint":true}
         },
         {
+            "name":"codelocal_agent_overview",
+            "description":"Read aggregate historical agent and verification checkpoint counts for an explicitly granted workspace after exact local human approval. No execution, plan content or current-tree verification.",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":true}
+        },
+        {
             "name":"codelocal_verification_status",
             "description":"Read the current grant's historical verification checkpoint after exact local human approval; never launches a process or asserts current source/task verification",
             "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
@@ -294,6 +300,18 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
             Ok(json!({"workspaces":grants.iter().map(|w| json!({
                 "workspaceId":w.workspace_id,"workspaceName":w.workspace_name
             })).collect::<Vec<_>>()}))
+        }
+        "codelocal_agent_overview" => {
+            #[cfg(unix)]
+            {
+                let input: MapInput = serde_json::from_value(arguments)
+                    .map_err(|_| "invalid agent overview arguments")?;
+                let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                    .map_err(|e| e.to_string())?;
+                reader.agent_overview()
+            }
+            #[cfg(not(unix))]
+            Err("durable agent checkpoints currently require Unix".into())
         }
         "codelocal_verification_status" => {
             #[cfg(unix)]
@@ -536,7 +554,7 @@ fn gated_call(
     }
     if matches!(
         name,
-        "codelocal_git_revision" | "codelocal_verification_status"
+        "codelocal_git_revision" | "codelocal_verification_status" | "codelocal_agent_overview"
     ) {
         let _: MapInput = serde_json::from_value(args.clone())
             .map_err(|_| "invalid metadata inspection arguments")?;
@@ -584,6 +602,7 @@ fn gated_call(
             | "codelocal_project_map"
             | "codelocal_git_revision"
             | "codelocal_verification_status"
+            | "codelocal_agent_overview"
             | "codelocal_symbol_search"
             | "codelocal_dependency_map"
             | "codelocal_rust_semantic"
@@ -740,8 +759,8 @@ mod tests {
         let disabled = dispatch_mode(&request, &registry, &approvals, &session, false).unwrap();
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
-        assert_eq!(catalog(false).as_array().unwrap().len(), 10);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 15);
+        assert_eq!(catalog(false).as_array().unwrap().len(), 11);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 16);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -979,7 +998,8 @@ mod tests {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
+        assert!(names.contains(&"codelocal_agent_overview"));
         assert!(names.contains(&"codelocal_symbol_search"));
         assert!(names.contains(&"codelocal_dependency_map"));
         assert!(
