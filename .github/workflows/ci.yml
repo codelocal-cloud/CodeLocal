@@ -21,6 +21,7 @@ jobs:
       - run: cargo test -p codelocal real_rust_analyzer -- --ignored
       - run: cargo test -p codelocal real_cargo_verification_cli_pass_fail_and_consent -- --ignored
       - run: cargo test -p codelocal real_cargo_agent_plan_cli -- --ignored
+      - run: cargo test -p codelocal real_cargo_agent_exact_edit_cli -- --ignored
   rust-beta-integration:
     name: Rust beta isolated PostgreSQL / Redis E2E
     runs-on: ubuntu-latest

@@ -1,5 +1,5 @@
 //! Bounded explicit local verification plans. No model-generated shell,
-//! arbitrary edits, remote execution, or automatic process restart.
+//! arbitrary commands, remote execution, or automatic process restart.
 use super::super::{CHECK_TIMEOUT, LocalReader, Profile, command_for, current_grant, run_process};
 use super::{
     CAP, dir, existing_at, hex_id, lock, lock_with_retries, manifest, reader_dir, scope, write_at,
@@ -41,11 +41,30 @@ struct Step {
     operation: Operation,
 }
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 enum Operation {
-    FileHash { path: String, sha256: String },
-    GitRevision { commit: String },
-    Cargo { profile: String },
+    FileHash {
+        path: String,
+        sha256: String,
+    },
+    GitRevision {
+        commit: String,
+    },
+    Cargo {
+        profile: String,
+    },
+    ExactEdit {
+        path: String,
+        before_sha256: String,
+        after_sha256: String,
+        old_text: String,
+        new_text: String,
+    },
 }
 impl Operation {
     fn kind(&self) -> &'static str {
@@ -53,6 +72,7 @@ impl Operation {
             Self::FileHash { .. } => "file_hash",
             Self::GitRevision { .. } => "git_revision",
             Self::Cargo { .. } => "cargo",
+            Self::ExactEdit { .. } => "exact_edit",
         }
     }
 }
@@ -79,7 +99,8 @@ impl Plan {
         }
         let mut ids = HashSet::new();
         let mut profiles = HashSet::new();
-        for step in &p.steps {
+        let mut edit = None;
+        for (index, step) in p.steps.iter().enumerate() {
             if !valid_id(&step.id)
                 || ids.contains(&step.id)
                 || step.depends_on.len() > MAX_STEPS
@@ -112,10 +133,51 @@ impl Plan {
                         return Err("unknown or repeated Cargo profile".into());
                     }
                 }
+                Operation::ExactEdit {
+                    path,
+                    before_sha256,
+                    after_sha256,
+                    old_text,
+                    new_text,
+                } => {
+                    if edit.is_some()
+                        || path.len() > 1024
+                        || !path.ends_with(".rs")
+                        || !validated_segments(path).is_ok_and(|parts| parts.join("/") == *path)
+                        || !hex_id(before_sha256, 64)
+                        || !hex_id(after_sha256, 64)
+                        || before_sha256 == after_sha256
+                        || old_text.is_empty()
+                        || old_text == new_text
+                        || old_text.len() > 4096
+                        || new_text.len() > 4096
+                        || old_text.contains('\0')
+                        || new_text.contains('\0')
+                    {
+                        return Err("one bounded exact Rust source edit with distinct pre/post hashes required".into());
+                    }
+                    edit = Some((index, path, after_sha256));
+                }
             }
             ids.insert(step.id.clone());
         }
+        if let Some((i, path, after)) = edit
+            && (!p.steps[i + 1..]
+                .iter()
+                .any(|s| matches!(&s.operation,Operation::Cargo{profile} if profile=="cargo-test"))
+                || !matches!(&p.steps.last().expect("nonempty").operation,Operation::FileHash{path:p,sha256} if p==path&&sha256==after))
+        {
+            return Err(
+                "edit plans require subsequent cargo-test and final hash assertion of edited file"
+                    .into(),
+            );
+        }
         Ok(p)
+    }
+    fn has_edit(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s.operation, Operation::ExactEdit { .. }))
     }
     fn digest(&self) -> Result<String, String> {
         let bytes = serde_json::to_vec(self).map_err(|_| "agent plan encoding failed")?;
@@ -190,7 +252,10 @@ impl State {
             || self.receipts.len() > self.steps.len()
             || !self.steps.iter().all(|s| {
                 valid_id(&s.id)
-                    && matches!(s.kind.as_str(), "file_hash" | "git_revision" | "cargo")
+                    && matches!(
+                        s.kind.as_str(),
+                        "file_hash" | "git_revision" | "cargo" | "exact_edit"
+                    )
                     && ids.insert(&s.id)
             })
         {
@@ -223,9 +288,15 @@ impl State {
                             | "check_interrupted"
                             | "check_wait_error"
                             | "check_capture_incomplete"
+                            | "edit_rejected_or_unknown"
+                            | "edit_postcondition_failed"
                     )
                 }
         }) {
+            return false;
+        }
+        let edit_count = self.steps.iter().filter(|s| s.kind == "exact_edit").count();
+        if edit_count > 1 || (edit_count == 1 && self.attempt != 1) {
             return false;
         }
         let all = self.receipts.iter().all(|r| r.passed);
@@ -241,12 +312,20 @@ impl State {
         }
     }
     fn report(&self, r: &LocalReader) -> Value {
+        let edit_index = self.steps.iter().position(|s| s.kind == "exact_edit");
+        let edit_verified =
+            edit_index.is_some_and(|i| self.receipts.get(i).is_some_and(|r| r.passed));
+        let edit_may_have_run = edit_index.is_some_and(|i| {
+            self.receipts.len() > i || self.active.is_some_and(|active| active >= i)
+        });
         json!({"workspaceId":r.workspace_id,"agentRunId":self.id,"planHash":self.plan_hash,"attempt":self.attempt,
             "state":match self.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed"},
             "steps":self.steps,"activeStep":self.active,"receipts":self.receipts,
             "requiredSteps":self.steps.len(),"passedSteps":self.receipts.iter().filter(|r|r.passed).count(),
             "allStepsPassed":self.phase==Phase::Passed,"recoveryRetries":self.recovery_retries,
-            "recoveryAction":match self.phase {Phase::Running=>Some("confirm_previous_processes_stopped_before_manual_retry"),Phase::Failed=>self.receipts.last().map(|r|recommendation(&r.code)),Phase::Passed=>None},
+            "editPlan":edit_index.is_some(),"editVerifiedAtStep":edit_verified,"editAndChecksPassed":edit_verified&&self.phase==Phase::Passed,
+            "editMayHaveRun":edit_may_have_run,"mutationReplayAllowed":false,
+            "recoveryAction":match self.phase {Phase::Passed=>None,_ if edit_index.is_some()=>Some("inspect_actual_file_and_create_new_explicit_plan_no_replay"),Phase::Running=>Some("confirm_previous_processes_stopped_before_manual_retry"),Phase::Failed=>self.receipts.last().map(|r|recommendation(&r.code))},
             "historical":true,"taskVerified":false,"currentTreeVerified":false,
             "securityVerified":false,"sandboxed":false,"persistent":true,"scope":"bounded_local_verification_plan"})
     }
@@ -299,6 +378,28 @@ fn execute(
                     ReadOutcome::Transient => "transient_read_exhausted",
                     ReadOutcome::Unavailable => "unavailable",
                     ReadOutcome::GrantChanged => "grant_changed",
+                };
+            }
+            Operation::ExactEdit {
+                path,
+                before_sha256,
+                after_sha256,
+                old_text,
+                new_text,
+            } => {
+                code = match r.edit_exact_checked(
+                    path,
+                    before_sha256,
+                    after_sha256,
+                    old_text,
+                    new_text,
+                ) {
+                    Ok(_) => match read_with_recovery(r, path, 0).0 {
+                        ReadOutcome::Hash(actual) if actual == *after_sha256 => "passed",
+                        ReadOutcome::GrantChanged => "grant_changed",
+                        _ => "edit_postcondition_failed",
+                    },
+                    Err(_) => "edit_rejected_or_unknown",
                 };
             }
             Operation::GitRevision { commit } => {
@@ -382,11 +483,32 @@ impl LocalReader {
         }
         Ok(
             json!({"workspaceId":self.workspace_id,"planHash":p.digest()?,"plan":p,"requiresTrustedProject":p.has_cargo(),
-            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS,"recoveryRetries":p.recovery_retries,"automaticProcessRetry":false}),
+            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS,"recoveryRetries":p.recovery_retries,"automaticProcessRetry":false,"requiresExplicitApply":p.has_edit()}),
         )
     }
     pub fn agent_run(&self, raw: &str, trusted: bool) -> Result<Value, String> {
         let plan = Plan::parse(raw)?;
+        if plan.has_edit() {
+            return Err("edit plans require agent-apply with exact preview digest".into());
+        }
+        self.start_agent_plan(plan, trusted)
+    }
+    pub fn agent_apply(
+        &self,
+        raw: &str,
+        expected_digest: &str,
+        trusted: bool,
+    ) -> Result<Value, String> {
+        let plan = Plan::parse(raw)?;
+        if !plan.has_edit() || !trusted || plan.digest()? != expected_digest {
+            return Err(
+                "explicit edit plan, exact preview digest and trusted-project consent required"
+                    .into(),
+            );
+        }
+        self.start_agent_plan(plan, trusted)
+    }
+    fn start_agent_plan(&self, plan: Plan, trusted: bool) -> Result<Value, String> {
         if plan.has_cargo() && !trusted {
             return Err("Cargo steps require explicit trusted-project consent".into());
         }
@@ -430,6 +552,9 @@ impl LocalReader {
         confirmed_stopped: bool,
     ) -> Result<Value, String> {
         let plan = Plan::parse(raw)?;
+        if plan.has_edit() {
+            return Err("mutation plans cannot be replayed; inspect file and create a new explicitly approved plan".into());
+        }
         if !confirmed_stopped || plan.has_cargo() && !trusted {
             return Err("explicit retry confirmation and trusted-project consent required".into());
         }

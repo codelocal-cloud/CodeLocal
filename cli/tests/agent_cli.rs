@@ -21,6 +21,153 @@ fn success(o: Output) -> String {
 }
 #[test]
 #[ignore = "requires installed Cargo"]
+fn real_cargo_agent_exact_edit_cli() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("project");
+    let state = t.path().join("state");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"),"[package]\nname = \"edit_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"edit_fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let source = root.join("src/lib.rs");
+    let before = "#[test]\nfn check() { assert_eq!(1, 2); }\n";
+    let after = "#[test]\nfn check() { assert_eq!(1, 1); }\n";
+    fs::write(&source, before).unwrap();
+    success(invoke(&root, &state, &["grant", "."]));
+    let ws = success(invoke(&root, &state, &["workspaces"]));
+    let id = ws.split('\t').next().unwrap();
+    let hash = |s: &str| hex::encode(Sha256::digest(s.as_bytes()));
+    let plan = |before: &str, after: &str, old: &str, new: &str| {
+        json!({"version":1,"steps":[
+            {"id":"edit","dependsOn":[],"operation":{"kind":"exact_edit","path":"src/lib.rs","beforeSha256":hash(before),"afterSha256":hash(after),"oldText":old,"newText":new}},
+            {"id":"test","dependsOn":["edit"],"operation":{"kind":"cargo","profile":"cargo-test"}},
+            {"id":"confirm","dependsOn":["test"],"operation":{"kind":"file_hash","path":"src/lib.rs","sha256":hash(after)}}
+        ]})
+    };
+    let raw = plan(before, after, "assert_eq!(1, 2)", "assert_eq!(1, 1)").to_string();
+    let preview: Value =
+        serde_json::from_str(&success(invoke(&root, &state, &["agent-plan", id, &raw]))).unwrap();
+    let digest = preview["planHash"].as_str().unwrap();
+    assert_eq!(preview["requiresExplicitApply"], true);
+    assert!(
+        !invoke(&root, &state, &["agent-run", id, &raw, "--trusted-project"])
+            .status
+            .success()
+    );
+    assert!(
+        !invoke(
+            &root,
+            &state,
+            &[
+                "agent-apply",
+                id,
+                &raw,
+                &"a".repeat(64),
+                "--trusted-project"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !invoke(&root, &state, &["agent-apply", id, &raw, digest])
+            .status
+            .success()
+    );
+    assert!(!state.join("agent-checkpoint-v1.json").exists());
+    assert_eq!(fs::read_to_string(&source).unwrap(), before);
+    let mut invalid: Value = serde_json::from_str(&raw).unwrap();
+    invalid["steps"].as_array_mut().unwrap().pop();
+    assert!(
+        !invoke(&root, &state, &["agent-plan", id, &invalid.to_string()])
+            .status
+            .success()
+    );
+    fs::write(&source, "externally changed").unwrap();
+    let rejected = invoke(
+        &root,
+        &state,
+        &["agent-apply", id, &raw, digest, "--trusted-project"],
+    );
+    assert!(!rejected.status.success());
+    let rejected: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rejected["receipts"][0]["code"], "edit_rejected_or_unknown");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "externally changed");
+    assert!(
+        !invoke(
+            &root,
+            &state,
+            &[
+                "agent-retry",
+                id,
+                &raw,
+                "--confirm-stopped",
+                "--trusted-project"
+            ]
+        )
+        .status
+        .success()
+    );
+    success(invoke(&root, &state, &["agent-clear-checkpoint"]));
+    fs::write(&source, before).unwrap();
+    let passed: Value = serde_json::from_str(&success(invoke(
+        &root,
+        &state,
+        &["agent-apply", id, &raw, digest, "--trusted-project"],
+    )))
+    .unwrap();
+    assert_eq!(passed["editAndChecksPassed"], true);
+    assert_eq!(passed["taskVerified"], false);
+    assert_eq!(passed["passedSteps"], 3);
+    assert_eq!(fs::read_to_string(&source).unwrap(), after);
+    let stored = fs::read_to_string(state.join("agent-checkpoint-v1.json")).unwrap();
+    assert!(!stored.contains("assert_eq!"));
+    assert!(!stored.contains("src/lib.rs"));
+    assert!(
+        !invoke(
+            &root,
+            &state,
+            &[
+                "agent-retry",
+                id,
+                &raw,
+                "--confirm-stopped",
+                "--trusted-project"
+            ]
+        )
+        .status
+        .success()
+    );
+    success(invoke(&root, &state, &["agent-clear-checkpoint"]));
+    let bad = plan(after, before, "assert_eq!(1, 1)", "assert_eq!(1, 2)").to_string();
+    let p: Value =
+        serde_json::from_str(&success(invoke(&root, &state, &["agent-plan", id, &bad]))).unwrap();
+    let failed = invoke(
+        &root,
+        &state,
+        &[
+            "agent-apply",
+            id,
+            &bad,
+            p["planHash"].as_str().unwrap(),
+            "--trusted-project",
+        ],
+    );
+    assert!(!failed.status.success());
+    let f: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(f["editVerifiedAtStep"], true);
+    assert_eq!(f["editAndChecksPassed"], false);
+    assert_eq!(f["receipts"].as_array().unwrap().len(), 2);
+    assert_eq!(f["receipts"][1]["code"], "check_failed");
+    assert_eq!(fs::read_to_string(&source).unwrap(), before);
+    assert_eq!(f["mutationReplayAllowed"], false);
+}
+
+#[test]
+#[ignore = "requires installed Cargo"]
 fn real_cargo_agent_plan_cli() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("project");

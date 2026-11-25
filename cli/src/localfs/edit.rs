@@ -48,7 +48,14 @@ impl LocalReader {
         let segments = validated_segments(relative)?;
         #[cfg(unix)]
         {
-            self.edit_unix(&segments, expected_sha256, old_text, new_text, replace_all)
+            self.edit_unix(
+                &segments,
+                expected_sha256,
+                old_text,
+                new_text,
+                replace_all,
+                None,
+            )
         }
         #[cfg(not(unix))]
         {
@@ -59,6 +66,44 @@ impl LocalReader {
         }
     }
 
+    /// Exact single replacement with both digests fixed before mutation.
+    #[cfg(unix)]
+    pub(super) fn edit_exact_checked(
+        &self,
+        relative: &str,
+        before: &str,
+        after: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<EditResult> {
+        if before.len() != 64
+            || after.len() != 64
+            || !before
+                .bytes()
+                .chain(after.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+            || before.eq_ignore_ascii_case(after)
+            || old.is_empty()
+            || old.len() > MAX_READ_BYTES as usize
+            || new.len() > MAX_READ_BYTES as usize
+            || old == new
+            || old.contains('\0')
+            || new.contains('\0')
+        {
+            return Err(LocalReadError::Denied(
+                "invalid exact edit pre/postconditions",
+            ));
+        }
+        self.edit_unix(
+            &validated_segments(relative)?,
+            before,
+            old,
+            new,
+            false,
+            Some(after),
+        )
+    }
+
     #[cfg(unix)]
     fn edit_unix(
         &self,
@@ -67,6 +112,7 @@ impl LocalReader {
         old_text: &str,
         new_text: &str,
         replace_all: bool,
+        expected_after: Option<&str>,
     ) -> Result<EditResult> {
         use rustix::fs::{CWD, Mode, OFlags, openat, renameat};
         use std::{
@@ -75,6 +121,16 @@ impl LocalReader {
             os::unix::fs::{MetadataExt, PermissionsExt},
         };
 
+        let authorized = || {
+            LocalReader::from_registry(
+                &crate::workspace::Registry::new(&self.index_state_dir),
+                &self.workspace_id,
+            )
+            .is_ok_and(|r| r.root == self.root && r.grant_at == self.grant_at)
+        };
+        if !authorized() {
+            return Err(LocalReadError::Denied("workspace grant changed"));
+        }
         let dir_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
         let mut parent =
             openat(CWD, &self.root, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
@@ -92,7 +148,7 @@ impl LocalReader {
                 .map_err(std::io::Error::from)?,
         );
         let metadata = original.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_READ_BYTES {
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_READ_BYTES {
             return Err(LocalReadError::Denied(
                 "editing non-regular or oversized files is forbidden",
             ));
@@ -121,6 +177,14 @@ impl LocalReader {
                 "old text is ambiguous; require replace_all",
             ));
         }
+        let replacements = if replace_all { count } else { 1 };
+        let predicted = source
+            .len()
+            .checked_sub(replacements.saturating_mul(old_text.len()))
+            .and_then(|n| n.checked_add(replacements.checked_mul(new_text.len())?));
+        if predicted.is_none_or(|n| n > MAX_READ_BYTES as usize) {
+            return Err(LocalReadError::Denied("edited file exceeds 2 MiB limit"));
+        }
         let result = if replace_all {
             source.replace(&old_text, &new_text)
         } else {
@@ -130,6 +194,11 @@ impl LocalReader {
             return Err(LocalReadError::Denied("edited file exceeds 2 MiB limit"));
         }
         let after_hash = hex::encode(Sha256::digest(result.as_bytes()));
+        if expected_after.is_some_and(|expected| !after_hash.eq_ignore_ascii_case(expected)) {
+            return Err(LocalReadError::Denied(
+                "SHA-256 postcondition does not match predicted edit",
+            ));
+        }
 
         // Create a random unique same-directory temp file through the verified
         // directory handle. TempGuard deletes it on any write/check/rename error.
@@ -169,6 +238,7 @@ impl LocalReader {
         );
         let latest_metadata = recent.metadata()?;
         if !latest_metadata.is_file()
+            || latest_metadata.nlink() != 1
             || latest_metadata.ino() != metadata.ino()
             || latest_metadata.dev() != metadata.dev()
             || latest_metadata.len() > MAX_READ_BYTES
@@ -181,6 +251,11 @@ impl LocalReader {
             Sha256::digest(&current).as_slice(),
         )) {
             return Err(LocalReadError::Denied("file changed during edit"));
+        }
+        if !authorized() {
+            return Err(LocalReadError::Denied(
+                "workspace grant changed before edit promotion",
+            ));
         }
         renameat(&parent, guard.file.as_str(), &parent, basename.as_str())
             .map_err(std::io::Error::from)?;
@@ -276,6 +351,69 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_edit_rejects_wrong_post_hash_hardlink_and_revocation() {
+        let (temp, reader) = setup();
+        let path = temp.path().join("project/main.rs");
+        let before = b"let value = 1;\n";
+        let after = b"let value = 2;\n";
+        fs::write(&path, before).unwrap();
+        assert!(
+            reader
+                .edit_exact_checked(
+                    "main.rs",
+                    &hash(before),
+                    &"a".repeat(64),
+                    "value = 1",
+                    "value = 2"
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let outside = temp.path().join("linked.rs");
+        fs::hard_link(&path, &outside).unwrap();
+        assert!(
+            reader
+                .edit_exact_checked(
+                    "main.rs",
+                    &hash(before),
+                    &hash(after),
+                    "value = 1",
+                    "value = 2"
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), before);
+        fs::remove_file(outside).unwrap();
+        assert!(
+            reader
+                .edit_exact_checked(
+                    "main.rs",
+                    &hash(before),
+                    &hash(after),
+                    "value = 1",
+                    "value = 2"
+                )
+                .is_ok()
+        );
+        assert_eq!(fs::read(&path).unwrap(), after);
+        let registry = Registry::new(temp.path().join("registry"));
+        assert!(registry.revoke(reader.workspace_id()).unwrap());
+        assert!(
+            reader
+                .edit_exact_checked(
+                    "main.rs",
+                    &hash(after),
+                    &hash(before),
+                    "value = 2",
+                    "value = 1"
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), after);
     }
 
     #[cfg(unix)]

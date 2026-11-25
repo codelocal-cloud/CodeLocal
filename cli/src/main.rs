@@ -30,7 +30,8 @@ Available in isolated Rust beta:
   codelocal verify-retry <id> --trusted-project --confirm-stopped  Restart all checks
   codelocal verify-clear-checkpoint  Forget the single local checkpoint (does not stop processes)
   codelocal agent-plan <id> <plan-json>      Validate a bounded local verification plan
-  codelocal agent-run <id> <plan-json> [--trusted-project]  Execute explicit plan
+  codelocal agent-run <id> <plan-json> [--trusted-project]  Execute non-edit plan
+  codelocal agent-apply <id> <plan-json> <plan-hash> --trusted-project  Apply explicit one-file edit and checks
   codelocal agent-status <id>        Inspect historical plan receipts
   codelocal agent-retry <id> <plan-json> --confirm-stopped [--trusted-project]  Restart exact plan
   codelocal agent-clear-checkpoint   Forget local agent checkpoint (does not stop processes)
@@ -380,7 +381,7 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "agent-plan" | "agent-run" | "agent-status" | "agent-retry" => {
+        "agent-plan" | "agent-run" | "agent-apply" | "agent-status" | "agent-retry" => {
             #[cfg(unix)]
             {
                 let valid = match command {
@@ -388,6 +389,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "agent-run" => {
                         args.len() == 3 || (args.len() == 4 && args[3] == "--trusted-project")
                     }
+                    "agent-apply" => args.len() == 5 && args[4] == "--trusted-project",
                     "agent-status" => args.len() == 2,
                     "agent-retry" => {
                         (args.len() == 4 || args.len() == 5)
@@ -405,6 +407,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 let result = match command {
                     "agent-plan" => reader.agent_plan(&args[2])?,
                     "agent-run" => reader.agent_run(&args[2], args.len() == 4)?,
+                    "agent-apply" => reader.agent_apply(&args[2], &args[3], true)?,
                     "agent-status" => reader.agent_status()?,
                     _ => reader.agent_retry(&args[2], args.len() == 5, true)?,
                 };
@@ -412,7 +415,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "{}",
                     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
                 );
-                if matches!(command, "agent-run" | "agent-retry")
+                if matches!(command, "agent-run" | "agent-apply" | "agent-retry")
                     && result["allStepsPassed"] != true
                 {
                     return Err("agent plan did not pass".into());
