@@ -57,11 +57,18 @@ pub struct ChatQuery {
     stream: Option<u8>,
 }
 impl ChatInput {
+    fn tool_preview(&self) -> bool {
+        self.mode.as_deref() == Some("tool_preview")
+    }
     fn valid(&self) -> bool {
         chat_threads::valid_request_id(&self.request_id)
             && model_router::Selection::parse(&self.model).is_some()
             && self.thread_id.as_deref().is_none_or(ai_providers::valid_id)
-            && self.mode.as_deref().unwrap_or("ask") == "ask"
+            && (self.mode.as_deref().unwrap_or("ask") == "ask"
+                || (self.tool_preview()
+                    && self.thread_id.is_none()
+                    && self.history.is_empty()
+                    && self.context_mode.as_deref().unwrap_or("off") == "off"))
             && matches!(
                 self.context_mode.as_deref().unwrap_or("off"),
                 "off" | "smart"
@@ -124,7 +131,7 @@ fn request_body(
         .map(|m| json!({"role":m.role,"content":m.content}))
         .collect();
     messages.push(json!({"role":"user","content":input.message}));
-    let body = match s.protocol.as_str() {
+    let mut body = match s.protocol.as_str() {
         "chat_completions" => {
             json!({"model":model,"messages":messages,"max_tokens":MAX_TOKENS,"stream":true,"stream_options":{"include_usage":true}})
         }
@@ -136,6 +143,19 @@ fn request_body(
         }
         _ => return Err(ProbeError::NetworkPolicy),
     };
+    if input.tool_preview() {
+        body["tools"] = crate::chat_tools::schema(&s.protocol)?;
+        match s.protocol.as_str() {
+            "chat_completions" | "responses" => {
+                body["tool_choice"] = json!("auto");
+                body["parallel_tool_calls"] = json!(false);
+            }
+            "anthropic_messages" => {
+                body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+            }
+            _ => return Err(ProbeError::Response),
+        }
+    }
     Ok((headers, body))
 }
 fn event(name: &str, value: Value) -> Event {
@@ -155,6 +175,7 @@ struct StreamState {
     thread_id: Option<String>,
     user_text: String,
     assistant_text: String,
+    tool_preview: bool,
     _permit: SemaphorePermit<'static>,
 }
 async fn read_item(
@@ -183,6 +204,13 @@ async fn next_event(mut state: StreamState) -> (Event, Option<StreamState>) {
             (event("delta", json!({"delta":text})), Some(state))
         }
         Ok(Item::Done) => {
+            let proposal = match state.decoder.proposal() {
+                Ok(p) => p,
+                Err(e) => return (sse_error(e.code()), None),
+            };
+            if proposal.is_some() && (!state.tool_preview || state.thread_id.is_some()) {
+                return (sse_error("unexpected_tool_proposal"), None);
+            }
             if let Some(id) = &state.thread_id
                 && let Err(e) = state
                     .store
@@ -232,7 +260,7 @@ async fn next_event(mut state: StreamState) -> (Event, Option<StreamState>) {
             (
                 event(
                     "done",
-                    json!({"usageRecorded":recorded,"persistent":state.thread_id.is_some(),"threadId":state.thread_id,"tool_calls":[],"truncated":state.decoder.truncated()}),
+                    json!({"usageRecorded":recorded,"persistent":state.thread_id.is_some(),"threadId":state.thread_id,"tool_calls":[],"truncated":state.decoder.truncated(),"toolPreview":state.tool_preview,"toolProposal":proposal,"executionStarted":false,"approvalGranted":false}),
                 ),
                 None,
             )
@@ -271,6 +299,13 @@ pub async fn chat(
     }
     if std::env::var("CODELOCAL_BETA_CHAT_STREAM").as_deref() != Ok("1") {
         return error(StatusCode::SERVICE_UNAVAILABLE, "beta_chat_stream_disabled");
+    }
+    let tool_preview = input.tool_preview();
+    if tool_preview && std::env::var("CODELOCAL_BETA_TOOL_PREVIEW").as_deref() != Ok("1") {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "beta_tool_preview_disabled",
+        );
     }
     let route = match model_router::resolve(&store, &user, &input.model).await {
         Ok(r) => r,
@@ -419,7 +454,11 @@ pub async fn chat(
     }
     let state = StreamState {
         response,
-        decoder: Decoder::new(&s.protocol),
+        decoder: if tool_preview {
+            Decoder::with_tools(&s.protocol)
+        } else {
+            Decoder::new(&s.protocol)
+        },
         store,
         user,
         model: route.model,
@@ -428,6 +467,7 @@ pub async fn chat(
         thread_id: input.thread_id,
         user_text: input.message,
         assistant_text: String::new(),
+        tool_preview,
         _permit: permit,
     };
     // Pull-based stream owns response and permit: dropping downstream drops
@@ -509,6 +549,34 @@ mod tests {
         i.thread_id = Some("a".repeat(32));
         i.history[0].content = "forged client history".into();
         assert!(i.valid());
+    }
+    #[test]
+    fn tool_preview_is_explicit_stateless_and_only_offers_fixed_tools() {
+        let mut i = input();
+        i.mode = Some("tool_preview".into());
+        assert!(!i.valid());
+        i.history.clear();
+        assert!(i.valid());
+        i.thread_id = Some("a".repeat(32));
+        assert!(!i.valid());
+        i.thread_id = None;
+        i.context_mode = Some("smart".into());
+        assert!(!i.valid());
+        i.context_mode = None;
+        for protocol in ["chat_completions", "responses", "anthropic_messages"] {
+            let s = Settings {
+                name: "Example".into(),
+                base_url: "https://api.example.com/v1".into(),
+                protocol: protocol.into(),
+                models: vec!["vendor/model".into()],
+                model_labels: BTreeMap::new(),
+                enabled: true,
+            };
+            let (_, b) = request_body(&s, "vendor/model", "fixture-secret", &i).unwrap();
+            assert_eq!(b["tools"].as_array().unwrap().len(), 2);
+            assert!(!b.to_string().contains("fixture-secret"));
+            assert!(b.get("tool_choice").is_some());
+        }
     }
     #[test]
     fn request_contains_only_selected_model_and_text() {

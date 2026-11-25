@@ -8,6 +8,7 @@ mod auth;
 mod auth_session;
 mod chat_stream;
 mod chat_threads;
+mod chat_tools;
 mod cloud_mcp;
 mod devices;
 // Verify request signatures before adding privileged native-runtime routes.

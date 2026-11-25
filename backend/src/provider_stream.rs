@@ -49,6 +49,8 @@ pub(crate) struct Decoder {
     anthropic_input: Option<i64>,
     done: bool,
     usage: Option<Usage>,
+    tools_enabled: bool,
+    tools: crate::chat_tools::Collector,
 }
 impl Decoder {
     pub fn new(protocol: &str) -> Self {
@@ -65,7 +67,20 @@ impl Decoder {
             anthropic_input: None,
             done: false,
             usage: None,
+            tools_enabled: false,
+            tools: Default::default(),
         }
+    }
+    pub fn with_tools(protocol: &str) -> Self {
+        let mut d = Self::new(protocol);
+        d.tools_enabled = true;
+        d
+    }
+    pub fn proposal(&self) -> Result<Option<crate::chat_tools::Proposal>, ProbeError> {
+        if !self.done {
+            return Err(ProbeError::Response);
+        }
+        self.tools.proposal()
     }
     pub fn truncated(&self) -> bool {
         self.truncated
@@ -146,7 +161,10 @@ impl Decoder {
         Ok(Some(Item::Delta(text.into())))
     }
     fn complete(&mut self) -> Result<Option<Item>, ProbeError> {
-        if !self.finish || self.text == 0 {
+        if !self.finish
+            || (self.text == 0 && !self.tools.has_call())
+            || self.tools.proposal().is_err()
+        {
             return Err(ProbeError::Response);
         }
         self.done = true;
@@ -183,10 +201,14 @@ impl Decoder {
                 }
                 let c = &choices[0];
                 let d = &c["delta"];
-                if d.get("tool_calls").is_some_and(|x| !x.is_null())
-                    || d.get("function_call").is_some_and(|x| !x.is_null())
-                {
+                if d.get("function_call").is_some_and(|x| !x.is_null()) {
                     return Err(ProbeError::Response);
+                }
+                if let Some(calls) = d.get("tool_calls").filter(|x| !x.is_null()) {
+                    if !self.tools_enabled || self.finish {
+                        return Err(ProbeError::Response);
+                    }
+                    self.tools.chat_chunk(calls)?;
                 }
                 let item = if let Some(text) = d["content"].as_str() {
                     self.delta(text)?
@@ -194,7 +216,15 @@ impl Decoder {
                     None
                 };
                 if let Some(reason) = c["finish_reason"].as_str() {
-                    if !matches!(reason, "stop" | "length") || self.finish {
+                    if self.finish {
+                        return Err(ProbeError::Response);
+                    }
+                    if self.tools.has_call() {
+                        if reason != "tool_calls" {
+                            return Err(ProbeError::Response);
+                        }
+                        self.tools.chat_finish()?;
+                    } else if !matches!(reason, "stop" | "length") {
                         return Err(ProbeError::Response);
                     }
                     self.truncated = reason == "length";
@@ -207,6 +237,9 @@ impl Decoder {
                 if !event.is_empty() && event != kind {
                     return Err(ProbeError::Response);
                 }
+                if self.tools_enabled && self.tools.responses(kind, &v)? {
+                    return Ok(None);
+                }
                 match kind {
                     "response.output_text.delta" => {
                         self.delta(v["delta"].as_str().ok_or(ProbeError::Response)?)
@@ -215,6 +248,7 @@ impl Decoder {
                         if v["response"]["status"] != "completed" {
                             return Err(ProbeError::Response);
                         }
+                        self.tools.responses_finish(&v["response"]["output"])?;
                         self.usage = counts(
                             &v["response"]["usage"],
                             "input_tokens",
@@ -250,6 +284,12 @@ impl Decoder {
                 if !event.is_empty() && event != kind {
                     return Err(ProbeError::Response);
                 }
+                if self.tools_enabled && self.tools.anthropic(kind, &v)? {
+                    if self.finish {
+                        return Err(ProbeError::Response);
+                    }
+                    return Ok(None);
+                }
                 match kind {
                     "content_block_start" => match v["content_block"]["type"].as_str() {
                         Some("text") => self.delta(
@@ -268,11 +308,13 @@ impl Decoder {
                         _ => Err(ProbeError::Response),
                     },
                     "message_delta" => {
+                        let reason = v["delta"]["stop_reason"].as_str();
                         if self.finish
-                            || !matches!(
-                                v["delta"]["stop_reason"].as_str(),
-                                Some("end_turn" | "max_tokens" | "stop_sequence")
-                            )
+                            || if self.tools.has_call() {
+                                reason != Some("tool_use") || self.tools.proposal().is_err()
+                            } else {
+                                !matches!(reason, Some("end_turn" | "max_tokens" | "stop_sequence"))
+                            }
                         {
                             return Err(ProbeError::Response);
                         }
@@ -380,6 +422,120 @@ mod tests {
                 })
             );
         }
+    }
+    fn frame(d: &mut Decoder, v: &Value) -> Result<Option<Item>, ProbeError> {
+        d.push(format!("data: {v}\n\n").as_bytes())?;
+        d.next()
+    }
+    #[test]
+    fn chat_tool_proposal_is_not_available_until_done() {
+        use serde_json::json;
+        let mut d = Decoder::with_tools("chat_completions");
+        let first = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"workspace_info","arguments":"{\"workspaceKey\":"}}]}}]});
+        let second = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"dev::workspace\"}"}}]}}]});
+        assert_eq!(frame(&mut d, &first), Ok(None));
+        assert_eq!(frame(&mut d, &second), Ok(None));
+        assert!(d.proposal().is_err());
+        assert_eq!(
+            frame(
+                &mut d,
+                &json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+            ),
+            Ok(None)
+        );
+        assert!(d.proposal().is_err());
+        d.push(b"data: [DONE]\n\n").unwrap();
+        assert_eq!(d.next(), Ok(Some(Item::Done)));
+        assert_eq!(
+            serde_json::to_value(d.proposal().unwrap().unwrap()).unwrap(),
+            json!({"callId":"call_1","name":"workspace_info","arguments":{"workspaceKey":"dev::workspace"}})
+        );
+        let mut normal = Decoder::new("chat_completions");
+        assert_eq!(frame(&mut normal, &first), Err(ProbeError::Response));
+    }
+    #[test]
+    fn responses_proposal_requires_matching_final_snapshot() {
+        use serde_json::json;
+        let start = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"workspace_list","arguments":""}});
+        let fragment = json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{}"});
+        let arguments = json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{}"});
+        let item = json!({"type":"function_call","status":"completed","id":"fc_1","call_id":"call_1","name":"workspace_list","arguments":"{}"});
+        let end = json!({"type":"response.output_item.done","output_index":0,"item":item});
+        for corrupt in [false, true] {
+            let mut d = Decoder::with_tools("responses");
+            for v in [&start, &fragment, &arguments, &end] {
+                assert_eq!(frame(&mut d, v), Ok(None));
+            }
+            assert!(d.proposal().is_err());
+            let mut final_item = item.clone();
+            if corrupt {
+                final_item["name"] = json!("workspace_info");
+            }
+            let result = frame(
+                &mut d,
+                &json!({"type":"response.completed","response":{"status":"completed","output":[final_item]}}),
+            );
+            if corrupt {
+                assert_eq!(result, Err(ProbeError::Response));
+            } else {
+                assert_eq!(result, Ok(Some(Item::Done)));
+                assert_eq!(d.proposal().unwrap().unwrap().call_id, "call_1");
+            }
+        }
+    }
+    #[test]
+    fn anthropic_proposal_requires_closed_block_and_tool_stop() {
+        use serde_json::json;
+        let start = json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"workspace_list","input":{}}});
+        for valid in [true, false] {
+            let mut d = Decoder::with_tools("anthropic_messages");
+            assert_eq!(frame(&mut d, &start), Ok(None));
+            if valid {
+                assert_eq!(
+                    frame(&mut d, &json!({"type":"content_block_stop","index":0})),
+                    Ok(None)
+                );
+            }
+            let stop = frame(
+                &mut d,
+                &json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            );
+            if valid {
+                assert_eq!(stop, Ok(None));
+                assert!(d.proposal().is_err());
+                assert_eq!(
+                    frame(&mut d, &json!({"type":"message_stop"})),
+                    Ok(Some(Item::Done))
+                );
+                assert_eq!(d.proposal().unwrap().unwrap().call_id, "toolu_1");
+            } else {
+                assert_eq!(stop, Err(ProbeError::Response));
+            }
+        }
+    }
+    #[test]
+    fn tool_fragments_reject_unknown_parallel_and_oversize() {
+        use serde_json::json;
+        let first = |name: &str, args: &str| json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":name,"arguments":args}}]}}]});
+        let mut d = Decoder::with_tools("chat_completions");
+        assert_eq!(
+            frame(&mut d, &first("terminal", "{}")),
+            Err(ProbeError::Response)
+        );
+        let mut d = Decoder::with_tools("chat_completions");
+        assert_eq!(
+            frame(&mut d, &first("workspace_list", &"x".repeat(2049))),
+            Err(ProbeError::Response)
+        );
+        let mut d = Decoder::with_tools("chat_completions");
+        assert_eq!(frame(&mut d, &first("workspace_list", "{}")), Ok(None));
+        assert_eq!(
+            frame(
+                &mut d,
+                &json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"type":"function","id":"call_2","function":{"name":"workspace_list","arguments":"{}"}}]}}]})
+            ),
+            Err(ProbeError::Response)
+        );
     }
     #[test]
     fn incomplete_tool_error_and_bounds_fail_closed() {
