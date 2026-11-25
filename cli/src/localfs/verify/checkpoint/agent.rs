@@ -58,6 +58,10 @@ enum Operation {
     Cargo {
         profile: String,
     },
+    CargoBaseline {
+        path: String,
+        sha256: String,
+    },
     ExactEdit {
         path: String,
         before_sha256: String,
@@ -72,6 +76,7 @@ impl Operation {
             Self::FileHash { .. } => "file_hash",
             Self::GitRevision { .. } => "git_revision",
             Self::Cargo { .. } => "cargo",
+            Self::CargoBaseline { .. } => "cargo_baseline",
             Self::ExactEdit { .. } => "exact_edit",
         }
     }
@@ -100,6 +105,7 @@ impl Plan {
         let mut ids = HashSet::new();
         let mut profiles = HashSet::new();
         let mut edit = None;
+        let mut baseline = None;
         for (index, step) in p.steps.iter().enumerate() {
             if !valid_id(&step.id)
                 || ids.contains(&step.id)
@@ -133,6 +139,20 @@ impl Plan {
                         return Err("unknown or repeated Cargo profile".into());
                     }
                 }
+                Operation::CargoBaseline { path, sha256 } => {
+                    if index != 0
+                        || baseline.is_some()
+                        || path.len() > 1024
+                        || !path.ends_with(".rs")
+                        || !validated_segments(path).is_ok_and(|p| p.join("/") == *path)
+                        || !hex_id(sha256, 64)
+                    {
+                        return Err(
+                            "baseline must be first and bind an exact Rust source hash".into()
+                        );
+                    }
+                    baseline = Some((path, sha256));
+                }
                 Operation::ExactEdit {
                     path,
                     before_sha256,
@@ -156,6 +176,9 @@ impl Plan {
                     {
                         return Err("one bounded exact Rust source edit with distinct pre/post hashes required".into());
                     }
+                    if baseline.is_some_and(|(p, h)| p != path || h != before_sha256) {
+                        return Err("baseline must bind the edit precondition".into());
+                    }
                     edit = Some((index, path, after_sha256));
                 }
             }
@@ -172,6 +195,9 @@ impl Plan {
                     .into(),
             );
         }
+        if baseline.is_some() && edit.is_none() {
+            return Err("baseline requires an exact edit plan".into());
+        }
         Ok(p)
     }
     fn has_edit(&self) -> bool {
@@ -184,9 +210,12 @@ impl Plan {
         Ok(hex::encode(Sha256::digest(bytes)))
     }
     fn has_cargo(&self) -> bool {
-        self.steps
-            .iter()
-            .any(|s| matches!(s.operation, Operation::Cargo { .. }))
+        self.steps.iter().any(|s| {
+            matches!(
+                s.operation,
+                Operation::Cargo { .. } | Operation::CargoBaseline { .. }
+            )
+        })
     }
     fn labels(&self) -> Vec<Label> {
         self.steps
@@ -215,6 +244,8 @@ struct Receipt {
     exit_code: Option<i32>,
     #[serde(default)]
     read_retries: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cargo_profile: Option<String>,
 }
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,7 +285,7 @@ impl State {
                 valid_id(&s.id)
                     && matches!(
                         s.kind.as_str(),
-                        "file_hash" | "git_revision" | "cargo" | "exact_edit"
+                        "file_hash" | "git_revision" | "cargo" | "exact_edit" | "cargo_baseline"
                     )
                     && ids.insert(&s.id)
             })
@@ -267,10 +298,18 @@ impl State {
                 && r.kind == label.kind
                 && r.read_retries <= self.recovery_retries
                 && (r.kind == "file_hash" || r.read_retries == 0)
+                && match r.cargo_profile.as_deref() {
+                    Some(p) => {
+                        matches!(r.kind.as_str(), "cargo" | "cargo_baseline")
+                            && Profile::parse(p).is_some()
+                            && (r.kind != "cargo_baseline" || p == "cargo-test")
+                    }
+                    None => r.kind != "cargo_baseline",
+                }
                 && (r.passed || i + 1 == self.receipts.len())
                 && if r.passed {
                     r.code == "passed"
-                        && if r.kind == "cargo" {
+                        && if matches!(r.kind.as_str(), "cargo" | "cargo_baseline") {
                             r.exit_code == Some(0)
                         } else {
                             r.exit_code.is_none()
@@ -290,13 +329,23 @@ impl State {
                             | "check_capture_incomplete"
                             | "edit_rejected_or_unknown"
                             | "edit_postcondition_failed"
+                            | "baseline_source_changed"
                     )
                 }
         }) {
             return false;
         }
         let edit_count = self.steps.iter().filter(|s| s.kind == "exact_edit").count();
-        if edit_count > 1 || (edit_count == 1 && self.attempt != 1) {
+        let baselines = self
+            .steps
+            .iter()
+            .filter(|s| s.kind == "cargo_baseline")
+            .count();
+        if baselines > 1
+            || (baselines == 1 && (edit_count != 1 || self.steps[0].kind != "cargo_baseline"))
+            || edit_count > 1
+            || (edit_count == 1 && self.attempt != 1)
+        {
             return false;
         }
         let all = self.receipts.iter().all(|r| r.passed);
@@ -318,7 +367,8 @@ impl State {
         let edit_may_have_run = edit_index.is_some_and(|i| {
             self.receipts.len() > i || self.active.is_some_and(|active| active >= i)
         });
-        json!({"workspaceId":r.workspace_id,"agentRunId":self.id,"planHash":self.plan_hash,"attempt":self.attempt,
+        let regression = regression_assessment(self);
+        json!({"regressionAssessment":regression,"workspaceId":r.workspace_id,"agentRunId":self.id,"planHash":self.plan_hash,"attempt":self.attempt,
             "state":match self.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed"},
             "steps":self.steps,"activeStep":self.active,"receipts":self.receipts,
             "requiredSteps":self.steps.len(),"passedSteps":self.receipts.iter().filter(|r|r.passed).count(),
@@ -330,6 +380,41 @@ impl State {
             "securityVerified":false,"sandboxed":false,"persistent":true,"scope":"bounded_local_verification_plan"})
     }
 }
+// Historical comparison of the same fixed Cargo profile, not a proof of
+// test identity, causality, or absence of regressions in the repository.
+fn regression_assessment(s: &State) -> Value {
+    let requested = s.steps.first().is_some_and(|l| l.kind == "cargo_baseline");
+    let baseline = s.receipts.first().filter(|r| r.kind == "cargo_baseline");
+    let edit_index = s.steps.iter().position(|l| l.kind == "exact_edit");
+    let post = edit_index
+        .and_then(|i| s.receipts.get(i + 1..))
+        .and_then(|rs| {
+            rs.iter()
+                .find(|r| r.kind == "cargo" && r.cargo_profile.as_deref() == Some("cargo-test"))
+        });
+    let outcome = if !requested {
+        "not_requested"
+    } else if baseline.is_none() {
+        "baseline_incomplete"
+    } else if baseline
+        .is_some_and(|r| r.code == "check_failed" && r.exit_code.is_some_and(|c| c != 0))
+    {
+        "baseline_check_failed"
+    } else if !baseline.is_some_and(|r| r.passed) {
+        "baseline_inconclusive"
+    } else if post.is_some_and(|r| r.code == "check_failed" && r.exit_code.is_some_and(|c| c != 0))
+    {
+        "post_check_failed_after_passing_baseline"
+    } else if s.phase == Phase::Passed && post.is_some_and(|r| r.passed) {
+        "selected_checks_passed_before_and_after"
+    } else {
+        "comparison_incomplete"
+    };
+    json!({"outcome":outcome,"profile":"cargo-test","baselinePassed":baseline.map(|r|r.passed),
+        "postCheckPassed":post.map(|r|r.passed),"fullRegressionVerified":false,
+        "scope":"historical_selected_cargo_exit_status"})
+}
+
 fn read(d: &Path) -> Result<Option<State>, String> {
     let Some(file) = existing_at(d, FILE)? else {
         return Ok(None);
@@ -365,6 +450,11 @@ fn execute(
     let mut code = "unavailable";
     let mut exit_code = None;
     let mut read_retries = 0;
+    let cargo_profile = match &step.operation {
+        Operation::Cargo { profile } => Some(profile.clone()),
+        Operation::CargoBaseline { .. } => Some("cargo-test".into()),
+        _ => None,
+    };
     if !current_grant(r) {
         code = "grant_changed";
     } else {
@@ -401,6 +491,30 @@ fn execute(
                     },
                     Err(_) => "edit_rejected_or_unknown",
                 };
+            }
+            Operation::CargoBaseline { path, sha256 } => {
+                if !matches!(read_with_recovery(r,path,0).0,ReadOutcome::Hash(h) if h==*sha256) {
+                    code = "baseline_source_changed";
+                } else if let Ok(before) = manifest(r)
+                    && let Ok(result) = runtime.block_on(run_process(
+                        command_for(r, Profile::Test),
+                        "cargo-test",
+                        CHECK_TIMEOUT,
+                        || current_grant(r),
+                    ))
+                {
+                    exit_code = result.exit_code;
+                    code = if !matches!(read_with_recovery(r,path,0).0,ReadOutcome::Hash(h) if h==*sha256)
+                    {
+                        "baseline_source_changed"
+                    } else if !manifest(r).is_ok_and(|after| after == before) {
+                        "manifest_changed"
+                    } else if !result.success {
+                        cargo_failure(result.termination)
+                    } else {
+                        "passed"
+                    };
+                }
             }
             Operation::GitRevision { commit } => {
                 if let Ok(revision) = r.git_revision().and_then(|v| {
@@ -445,6 +559,7 @@ fn execute(
         duration_ms: start.elapsed().as_millis() as u64,
         exit_code,
         read_retries,
+        cargo_profile,
     }
 }
 fn run(r: &LocalReader, d: &Path, mut state: State, plan: &Plan) -> Result<Value, String> {
@@ -483,7 +598,7 @@ impl LocalReader {
         }
         Ok(
             json!({"workspaceId":self.workspace_id,"planHash":p.digest()?,"plan":p,"requiresTrustedProject":p.has_cargo(),
-            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS,"recoveryRetries":p.recovery_retries,"automaticProcessRetry":false,"requiresExplicitApply":p.has_edit()}),
+            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS,"recoveryRetries":p.recovery_retries,"automaticProcessRetry":false,"requiresExplicitApply":p.has_edit(),"hasRegressionBaseline":p.steps.iter().any(|s|matches!(s.operation,Operation::CargoBaseline{..}))}),
         )
     }
     pub fn agent_run(&self, raw: &str, trusted: bool) -> Result<Value, String> {

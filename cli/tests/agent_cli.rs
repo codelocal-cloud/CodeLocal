@@ -21,6 +21,102 @@ fn success(o: Output) -> String {
 }
 #[test]
 #[ignore = "requires installed Cargo"]
+fn real_cargo_agent_regression_baseline_cli() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("project");
+    let state = t.path().join("state");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"),"[package]\nname = \"regression_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"regression_fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let source = root.join("src/lib.rs");
+    let good = "pub fn answer() -> i32 { 42 }\n#[test]\nfn check() { assert_eq!(answer(), 42); }\n";
+    let bad = good.replace("{ 42 }", "{ 41 }");
+    let improved = good.replace("{ 42 }", "{ 40 + 2 }");
+    let hash = |s: &str| hex::encode(Sha256::digest(s.as_bytes()));
+    fs::write(&source, &bad).unwrap();
+    success(invoke(&root, &state, &["grant", "."]));
+    let ws = success(invoke(&root, &state, &["workspaces"]));
+    let id = ws.split('\t').next().unwrap();
+    let plan = |before: &str, after: &str, old: &str, new: &str| {
+        json!({"version":1,"steps":[
+            {"id":"baseline","dependsOn":[],"operation":{"kind":"cargo_baseline","path":"src/lib.rs","sha256":hash(before)}},
+            {"id":"edit","dependsOn":["baseline"],"operation":{"kind":"exact_edit","path":"src/lib.rs","beforeSha256":hash(before),"afterSha256":hash(after),"oldText":old,"newText":new}},
+            {"id":"test","dependsOn":["edit"],"operation":{"kind":"cargo","profile":"cargo-test"}},
+            {"id":"confirm","dependsOn":["test"],"operation":{"kind":"file_hash","path":"src/lib.rs","sha256":hash(after)}}
+        ]})
+    };
+    let apply = |plan: Value| {
+        let raw = plan.to_string();
+        let preview: Value =
+            serde_json::from_str(&success(invoke(&root, &state, &["agent-plan", id, &raw])))
+                .unwrap();
+        assert_eq!(preview["hasRegressionBaseline"], true);
+        let result = invoke(
+            &root,
+            &state,
+            &[
+                "agent-apply",
+                id,
+                &raw,
+                preview["planHash"].as_str().unwrap(),
+                "--trusted-project",
+            ],
+        );
+        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.success(), value["allStepsPassed"] == true);
+        value
+    };
+    let mut invalid = plan(&bad, good, "{ 41 }", "{ 42 }");
+    invalid["steps"][0]["operation"]["sha256"] = json!("a".repeat(64));
+    assert!(
+        !invoke(&root, &state, &["agent-plan", id, &invalid.to_string()])
+            .status
+            .success()
+    );
+    let baseline_failed = apply(plan(&bad, good, "{ 41 }", "{ 42 }"));
+    assert_eq!(
+        baseline_failed["regressionAssessment"]["outcome"],
+        "baseline_check_failed"
+    );
+    assert_eq!(baseline_failed["editMayHaveRun"], false);
+    assert_eq!(baseline_failed["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(&source).unwrap(), bad);
+    success(invoke(&root, &state, &["agent-clear-checkpoint"]));
+    fs::write(&source, good).unwrap();
+    let regression = apply(plan(good, &bad, "{ 42 }", "{ 41 }"));
+    assert_eq!(
+        regression["regressionAssessment"]["outcome"],
+        "post_check_failed_after_passing_baseline"
+    );
+    assert_eq!(regression["regressionAssessment"]["baselinePassed"], true);
+    assert_eq!(regression["regressionAssessment"]["postCheckPassed"], false);
+    assert_eq!(regression["editAndChecksPassed"], false);
+    assert_eq!(fs::read_to_string(&source).unwrap(), bad);
+    success(invoke(&root, &state, &["agent-clear-checkpoint"]));
+    fs::write(&source, good).unwrap();
+    let passed = apply(plan(good, &improved, "{ 42 }", "{ 40 + 2 }"));
+    assert_eq!(
+        passed["regressionAssessment"]["outcome"],
+        "selected_checks_passed_before_and_after"
+    );
+    assert_eq!(
+        passed["regressionAssessment"]["fullRegressionVerified"],
+        false
+    );
+    assert_eq!(passed["taskVerified"], false);
+    assert_eq!(fs::read_to_string(&source).unwrap(), improved);
+    assert_eq!(passed["passedSteps"], 4);
+    let status: Value =
+        serde_json::from_str(&success(invoke(&root, &state, &["agent-status", id]))).unwrap();
+    assert_eq!(passed, status);
+}
+
+#[test]
+#[ignore = "requires installed Cargo"]
 fn real_cargo_agent_exact_edit_cli() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("project");
