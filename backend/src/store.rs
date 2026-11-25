@@ -464,6 +464,7 @@ include!("store_runtime_settings.rs");
 include!("store_runtime_secrets.rs");
 include!("store_oauth.rs");
 include!("store_knowledge.rs");
+include!("store_ai_providers.rs");
 
 #[cfg(test)]
 mod tests {
@@ -1097,6 +1098,121 @@ mod tests {
             .await
             .unwrap();
         drop(client);
+        // Real-store provider CRUD and encrypted key isolation.
+        let provider_path = "/api/v1/dashboard/ai/providers";
+        let provider_request =
+            |method: &str, path: &str, request_origin: &str, payload: serde_json::Value| {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::COOKIE, &combined)
+                    .header(header::USER_AGENT, "CodeLocal Integration Test/1.0")
+                    .header(header::ORIGIN, request_origin)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            };
+        let payload = serde_json::json!({"name":"Fixture Provider","baseUrl":"https://api.example.com/v1","protocol":"chat_completions","models":["vendor/model"],"modelLabels":{"vendor/model":"Fixture model"},"apiKey":"only-beta-test-provider-key","enabled":true});
+        let denied = app
+            .clone()
+            .oneshot(provider_request(
+                "POST",
+                provider_path,
+                "https://foreign.example.com",
+                payload.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let created = app
+            .clone()
+            .oneshot(provider_request("POST", provider_path, &origin, payload))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = created.into_body().collect().await.unwrap().to_bytes();
+        let p: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p["provider"]["hasCredential"], true);
+        assert!(!p.to_string().contains("only-beta-test-provider-key"));
+        let pid = p["provider"]["id"].as_str().unwrap();
+        let path = format!("{provider_path}/{pid}");
+        let client = store.pool.get().await.unwrap();
+        let row=client.query_one("SELECT nonce,ciphertext FROM codelocal_beta_ai_providers WHERE user_id=$1 AND id=$2",&[&user_id,&pid]).await.unwrap();
+        let nonce: Vec<u8> = row.get(0);
+        let ciphertext: Vec<u8> = row.get(1);
+        assert_eq!(nonce.len(), 12);
+        assert_ne!(ciphertext, b"only-beta-test-provider-key");
+        drop(client);
+        assert!(store.list_ai_providers(&guest_id).await.unwrap().is_empty());
+        assert!(!store.delete_ai_provider(&guest_id, pid).await.unwrap());
+        let key = crate::ai_providers::ProviderKey::from_env().unwrap();
+        let change: crate::ai_providers::Mutation =
+            serde_json::from_value(serde_json::json!({"enabled":false})).unwrap();
+        assert!(
+            store
+                .save_ai_provider(&guest_id, Some(pid), &change, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        let denied = app
+            .clone()
+            .oneshot(provider_request(
+                "PATCH",
+                &path,
+                &origin,
+                serde_json::json!({"baseUrl":"https://other.example.com/v1"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let updated = app
+            .clone()
+            .oneshot(provider_request(
+                "PATCH",
+                &path,
+                &origin,
+                serde_json::json!({"enabled":false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let list = app
+            .clone()
+            .oneshot(provider_request(
+                "GET",
+                provider_path,
+                &origin,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let value: serde_json::Value =
+            serde_json::from_slice(&list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(value["providers"][0]["enabled"], false);
+        assert!(!value.to_string().contains("ciphertext"));
+        assert!(!value.to_string().contains("only-beta-test-provider-key"));
+        let client = store.pool.get().await.unwrap();
+        let row=client.query_one("SELECT nonce,ciphertext FROM codelocal_beta_ai_providers WHERE user_id=$1 AND id=$2",&[&user_id,&pid]).await.unwrap();
+        assert_eq!(row.get::<_, Vec<u8>>(0), nonce);
+        assert_eq!(row.get::<_, Vec<u8>>(1), ciphertext);
+        drop(client);
+        assert_eq!(
+            app.clone()
+                .oneshot(provider_request(
+                    "DELETE",
+                    &path,
+                    &origin,
+                    serde_json::Value::Null
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(store.list_ai_providers(&user_id).await.unwrap().is_empty());
         let invite = integration_invite(&app, &combined).await;
         assert_eq!(invite["directCount"], 1);
         assert_eq!(invite["activeCount"], 0);

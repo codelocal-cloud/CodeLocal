@@ -80,10 +80,12 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/migrations/006_beta_runtime_secrets.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/007_beta_oauth.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/008_beta_knowledge.sql
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/009_beta_ai_providers.sql
       - name: Auth → pairing → workspace → nonce/revocation E2E
         run: |
           set -euo pipefail
           export CODELOCAL_BETA_RUNTIME_SECRET_KEY_HEX="$(openssl rand -hex 32)"
+          export CODELOCAL_BETA_PROVIDER_KEY_HEX="$(openssl rand -hex 32)"
           cargo test -p codelocal-backend isolated_beta_login_account_logout_real_stores -- --ignored --nocapture
 
   web:

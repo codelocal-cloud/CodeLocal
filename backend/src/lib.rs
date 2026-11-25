@@ -3,6 +3,7 @@
 //! their authorization and protocol contracts are implemented and tested.
 
 mod admin;
+mod ai_providers;
 mod auth;
 mod auth_session;
 mod cloud_mcp;
@@ -134,6 +135,18 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
         .route(
             "/api/v1/runtime/settings/execution",
             axum::routing::post(runtime_settings::set_execution),
+        )
+        .route(
+            "/api/v1/dashboard/ai/providers",
+            get(ai_providers::list).post(ai_providers::create),
+        )
+        .route(
+            "/api/v1/dashboard/ai/providers/{id}",
+            axum::routing::patch(ai_providers::update).delete(ai_providers::delete),
+        )
+        .route(
+            "/api/v1/dashboard/ai/providers/{id}/test",
+            axum::routing::post(ai_providers::test_connection),
         )
         .route("/api/v1/dashboard/overview", get(overview::overview))
         .route("/api/v1/workspaces", get(workspaces::catalog))

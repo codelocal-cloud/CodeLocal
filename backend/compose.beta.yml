@@ -21,6 +21,7 @@ services:
       - ./migrations/006_beta_runtime_secrets.sql:/docker-entrypoint-initdb.d/006_beta_runtime_secrets.sql:ro
       - ./migrations/007_beta_oauth.sql:/docker-entrypoint-initdb.d/007_beta_oauth.sql:ro
       - ./migrations/008_beta_knowledge.sql:/docker-entrypoint-initdb.d/008_beta_knowledge.sql:ro
+      - ./migrations/009_beta_ai_providers.sql:/docker-entrypoint-initdb.d/009_beta_ai_providers.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U codelocal_beta -d codelocal_beta"]
       interval: 3s
