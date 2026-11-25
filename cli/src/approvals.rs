@@ -287,6 +287,7 @@ impl ApprovalStore {
                 | "codelocal_local_read_many"
                 | "codelocal_project_map"
                 | "codelocal_git_revision"
+                | "codelocal_verification_status"
                 | "codelocal_symbol_search"
                 | "codelocal_dependency_map"
                 | "codelocal_rust_semantic"

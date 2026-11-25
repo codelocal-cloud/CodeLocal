@@ -14,6 +14,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod checkpoint;
+pub use checkpoint::clear_checkpoint;
+
 const OUTPUT_CAP: usize = 64 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 

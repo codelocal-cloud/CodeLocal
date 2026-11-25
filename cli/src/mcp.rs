@@ -133,6 +133,12 @@ fn catalog(semantic: bool) -> Value {
             "annotations":{"readOnlyHint":true}
         },
         {
+            "name":"codelocal_verification_status",
+            "description":"Read the current grant's historical verification checkpoint after exact local human approval; never launches a process or asserts current source/task verification",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":true}
+        },
+        {
             "name":"codelocal_git_revision",
             "description":"Read root checkout HEAD/branch reference after exact local human approval; no Git process, object verification, working tree status or mutations",
             "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
@@ -283,6 +289,18 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
             Ok(json!({"workspaces":grants.iter().map(|w| json!({
                 "workspaceId":w.workspace_id,"workspaceName":w.workspace_name
             })).collect::<Vec<_>>()}))
+        }
+        "codelocal_verification_status" => {
+            #[cfg(unix)]
+            {
+                let input: MapInput = serde_json::from_value(arguments)
+                    .map_err(|_| "invalid verification status arguments")?;
+                let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                    .map_err(|e| e.to_string())?;
+                reader.verification_status()
+            }
+            #[cfg(not(unix))]
+            Err("durable verification checkpoints currently require Unix".into())
         }
         "codelocal_git_revision" => {
             let input: MapInput =
@@ -499,9 +517,12 @@ fn gated_call(
     if semantic_tool(name) && !semantic {
         return Err("semantic MCP is disabled; start local MCP with --semantic explicitly".into());
     }
-    if name == "codelocal_git_revision" {
-        let _: MapInput =
-            serde_json::from_value(args.clone()).map_err(|_| "invalid Git revision arguments")?;
+    if matches!(
+        name,
+        "codelocal_git_revision" | "codelocal_verification_status"
+    ) {
+        let _: MapInput = serde_json::from_value(args.clone())
+            .map_err(|_| "invalid metadata inspection arguments")?;
     } else if name == "codelocal_brain_memories" {
         let input: DependencyInput =
             serde_json::from_value(args.clone()).map_err(|_| "invalid brain memory arguments")?;
@@ -542,6 +563,7 @@ fn gated_call(
             | "codelocal_local_search"
             | "codelocal_project_map"
             | "codelocal_git_revision"
+            | "codelocal_verification_status"
             | "codelocal_symbol_search"
             | "codelocal_dependency_map"
             | "codelocal_rust_semantic"
@@ -697,8 +719,8 @@ mod tests {
         let disabled = dispatch_mode(&request, &registry, &approvals, &session, false).unwrap();
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
-        assert_eq!(catalog(false).as_array().unwrap().len(), 9);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 13);
+        assert_eq!(catalog(false).as_array().unwrap().len(), 10);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 14);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -903,7 +925,7 @@ mod tests {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         assert!(names.contains(&"codelocal_symbol_search"));
         assert!(names.contains(&"codelocal_dependency_map"));
         assert!(

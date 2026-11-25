@@ -25,6 +25,10 @@ Available in isolated Rust beta:
   codelocal git-revision <id>        Inspect root Git HEAD/branch ref (local, read-only)
   codelocal verify-run <id> --trusted-project <profile...>  Run 1-4 fixed Cargo checks locally
     profiles: cargo-fmt, cargo-check, cargo-test, cargo-clippy (trusted code only)
+  codelocal verify-start <id> --trusted-project <profile...>  Start durable verification checkpoint
+  codelocal verify-status <id>       Inspect historical checkpoint (no execution)
+  codelocal verify-retry <id> --trusted-project --confirm-stopped  Restart all checks
+  codelocal verify-clear-checkpoint  Forget the single local checkpoint (does not stop processes)
   codelocal project-map <id>         Inspect bounded project structure locally
   codelocal source-index <id> <file>  List lexical symbols and import candidates
   codelocal symbol-search <id> <name> [limit]  Find exact declaration candidates
@@ -370,6 +374,55 @@ fn run(args: &[String]) -> Result<(), String> {
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
             );
             Ok(())
+        }
+        "verify-start" | "verify-status" | "verify-retry" => {
+            #[cfg(unix)]
+            {
+                let valid = match command {
+                    "verify-start" => args.len() >= 4 && args[2] == "--trusted-project",
+                    "verify-status" => args.len() == 2,
+                    "verify-retry" => {
+                        args.len() == 4
+                            && args[2] == "--trusted-project"
+                            && args[3] == "--confirm-stopped"
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err("invalid checkpoint arguments; see --help".into());
+                }
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                let reader =
+                    LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
+                let result = match command {
+                    "verify-start" => reader.verification_start(&args[3..], true)?,
+                    "verify-status" => reader.verification_status()?,
+                    _ => reader.verification_retry(true, true)?,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                );
+                if command != "verify-status" && result["allChecksPassed"] != true {
+                    return Err("one or more checkpoint checks did not pass".into());
+                }
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("durable verification checkpoints currently require Unix".into())
+        }
+        "verify-clear-checkpoint" if args.len() == 1 => {
+            #[cfg(unix)]
+            {
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    json!({"removed":codelocal::localfs::clear_checkpoint(&registry)?})
+                );
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("durable verification checkpoints currently require Unix".into())
         }
         "verify-run" if args.len() >= 4 && args[2] == "--trusted-project" => {
             #[cfg(unix)]
