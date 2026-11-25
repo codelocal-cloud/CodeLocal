@@ -461,6 +461,7 @@ fn signed_post(
             "/api/client/workspaces/sync"
                 | "/api/client/auth/logout"
                 | "/api/client/knowledge/sync"
+                | "/api/client/agent/status/sync"
         )
     {
         return Err("refusing signed request to unknown beta origin/path".into());
@@ -613,6 +614,102 @@ pub fn sync_knowledge(workspace_id: &str, publish: bool) -> Result<serde_json::V
         return Err("unexpected beta knowledge acknowledgement".into());
     }
     Ok(json!({"workspaceId":workspace_id,"action":action,"acknowledged":true,"metadataOnly":true}))
+}
+
+/// Explicit aggregate-only publication. No checkpoint IDs or source are sent.
+#[cfg(unix)]
+pub fn sync_agent_status(workspace_id: &str, publish: bool) -> Result<serde_json::Value, String> {
+    if workspace_id.is_empty()
+        || matches!(workspace_id, "." | "..")
+        || workspace_id.len() > 80
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid workspace ID".into());
+    }
+    let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+    let origin = beta_url()?;
+    let credential =
+        load_credential(registry.state_dir())?.ok_or("no paired beta device; run login first")?;
+    let action = if publish { "publish" } else { "withdraw" };
+    let snapshot = if publish {
+        let reader = crate::localfs::LocalReader::from_registry(&registry, workspace_id)
+            .map_err(|e| e.to_string())?;
+        Some(agent_status_projection(&reader.agent_overview()?)?)
+    } else {
+        None
+    };
+    let payload = serde_json::to_vec(
+        &json!({"workspaceId":workspace_id,"action":action,"snapshot":snapshot}),
+    )
+    .map_err(|_| "agent status encoding failed")?;
+    let response = signed_post(
+        &credential,
+        &origin,
+        "/api/client/agent/status/sync",
+        payload,
+    )
+    .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "beta agent status sync failed ({})",
+            response.status()
+        ));
+    }
+    let v: serde_json::Value = response
+        .json()
+        .map_err(|_| "invalid beta agent status response")?;
+    if v["workspaceId"] != workspace_id
+        || v["action"] != action
+        || v["acknowledged"] != true
+        || v["historical"] != true
+    {
+        return Err("unexpected agent status acknowledgement".into());
+    }
+    Ok(
+        json!({"workspaceId":workspace_id,"action":action,"acknowledged":true,"historical":true,"metadataOnly":true}),
+    )
+}
+#[cfg(unix)]
+fn agent_status_projection(v: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let project = |key: &str,
+                   required: &str,
+                   completed: &str,
+                   passed: &str|
+     -> Result<serde_json::Value, String> {
+        let s = &v[key];
+        let state = s["state"].as_str().ok_or("checkpoint state missing")?;
+        if state == "no_current_checkpoint" {
+            return Ok(json!({"state":state,"required":0,"completed":0,"passed":0,"attempt":0}));
+        }
+        if !matches!(
+            state,
+            "passed" | "failed" | "interrupted_or_unknown" | "runner_error"
+        ) {
+            return Err("invalid checkpoint state".into());
+        }
+        let number = |k: &str| s[k].as_u64().ok_or("checkpoint count missing");
+        Ok(
+            json!({"state":state,"required":number(required)?,"completed":number(completed)?,"passed":number(passed)?,"attempt":number("attempt")?}),
+        )
+    };
+    Ok(
+        json!({"version":1,"agent":project("agent","requiredSteps","completedSteps","passedSteps")?,"verification":project("verification","requiredChecks","completedChecks","passedChecks")?}),
+    )
+}
+#[cfg(all(test, unix))]
+mod agent_status_tests {
+    use super::*;
+    #[test]
+    fn publication_projection_is_aggregate_only() {
+        let v = json!({"agent":{"state":"passed","requiredSteps":2,"completedSteps":2,"passedSteps":2,"attempt":1,"planHash":"private","activeStep":null},"verification":{"state":"no_current_checkpoint"},"workspaceId":"private"});
+        let p = agent_status_projection(&v).unwrap();
+        assert_eq!(p["agent"]["passed"], 2);
+        assert_eq!(p["verification"]["required"], 0);
+        assert!(!p.to_string().contains("private"));
+        assert!(agent_status_projection(&json!({})).is_err());
+    }
 }
 
 /// Explicitly revoke a beta device in the Cloud before forgetting its local

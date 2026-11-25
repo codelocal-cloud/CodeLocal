@@ -3,6 +3,7 @@
 //! their authorization and protocol contracts are implemented and tested.
 
 mod admin;
+mod agent_monitor;
 mod ai_providers;
 mod auth;
 mod auth_session;
@@ -196,6 +197,14 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
         )
         .route("/api/v1/dashboard/overview", get(overview::overview))
         .route("/api/v1/workspaces", get(workspaces::catalog))
+        .route(
+            "/api/v1/dashboard/agent/status",
+            get(agent_monitor::catalog),
+        )
+        .route(
+            "/api/client/agent/status/sync",
+            axum::routing::post(agent_monitor::sync),
+        )
         .route("/api/v1/knowledge/graph", get(knowledge_dashboard::graph))
         .route("/api/v1/knowledge/health", get(knowledge_dashboard::health))
         .route("/api/v1/code/graph", get(knowledge_dashboard::code_graph))

@@ -464,6 +464,7 @@ include!("store_runtime_settings.rs");
 include!("store_runtime_secrets.rs");
 include!("store_oauth.rs");
 include!("store_knowledge.rs");
+include!("store_agent_monitor.rs");
 include!("store_ai_providers.rs");
 include!("store_chat_threads.rs");
 include!("store_tool_approvals.rs");
@@ -2092,6 +2093,50 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.knowledge_catalog(&guest_id).await.unwrap().len(), 1);
+        let agent_snapshot:crate::agent_monitor::Snapshot=serde_json::from_value(serde_json::json!({"version":1,"agent":{"state":"passed","required":1,"completed":1,"passed":1,"attempt":1},"verification":{"state":"no_current_checkpoint","required":0,"completed":0,"passed":0,"attempt":0}})).unwrap();
+        assert!(
+            store
+                .publish_agent_snapshot(
+                    &guest_device,
+                    &guest_ws.workspace_id,
+                    Some(&agent_snapshot)
+                )
+                .await
+                .unwrap()
+        );
+        let reports = store.agent_snapshot_catalog(&guest_id).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["snapshot"]["agent"]["passed"], 1);
+        assert!(
+            store
+                .agent_snapshot_catalog(&user_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .publish_agent_snapshot(&guest_device, &guest_ws.workspace_id, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .agent_snapshot_catalog(&guest_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .publish_agent_snapshot(
+                    &guest_device,
+                    &guest_ws.workspace_id,
+                    Some(&agent_snapshot)
+                )
+                .await
+                .unwrap()
+        );
         assert!(store.knowledge_catalog(&user_id).await.unwrap().is_empty());
         let graph = app
             .clone()
@@ -2197,6 +2242,23 @@ mod tests {
                 .is_empty()
         );
         assert!(store.knowledge_catalog(&guest_id).await.unwrap().is_empty());
+        assert!(
+            store
+                .agent_snapshot_catalog(&guest_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .publish_agent_snapshot(
+                    &guest_device,
+                    &guest_ws.workspace_id,
+                    Some(&agent_snapshot)
+                )
+                .await
+                .unwrap()
+        );
         assert!(
             !store
                 .publish_knowledge(

@@ -28,6 +28,7 @@ services:
       - ./migrations/013_beta_tool_execution.sql:/docker-entrypoint-initdb.d/013_beta_tool_execution.sql:ro
       - ./migrations/014_beta_tool_continuation.sql:/docker-entrypoint-initdb.d/014_beta_tool_continuation.sql:ro
       - ./migrations/015_beta_native_tool_context.sql:/docker-entrypoint-initdb.d/015_beta_native_tool_context.sql:ro
+      - ./migrations/016_beta_agent_snapshots.sql:/docker-entrypoint-initdb.d/016_beta_agent_snapshots.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U codelocal_beta -d codelocal_beta"]
       interval: 3s

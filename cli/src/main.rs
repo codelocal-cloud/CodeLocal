@@ -34,6 +34,8 @@ Available in isolated Rust beta:
   codelocal agent-apply <id> <plan-json> <plan-hash> --trusted-project  Apply explicit one-file edit and checks
   codelocal agent-status <id>        Inspect historical plan receipts
   codelocal agent-overview <id>      Read aggregate historical checkpoint counts
+  codelocal agent-status-sync <id>   Explicitly publish historical aggregate status
+  codelocal agent-status-withdraw <id>  Withdraw published status
   codelocal agent-retry <id> <plan-json> --confirm-stopped [--trusted-project]  Restart exact plan
   codelocal agent-clear-checkpoint   Forget local agent checkpoint (does not stop processes)
   codelocal project-map <id>         Inspect bounded project structure locally
@@ -228,6 +230,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?
             );
             Ok(())
+        }
+        "agent-status-sync" | "agent-status-withdraw" if args.len() == 2 => {
+            #[cfg(unix)]
+            {
+                let result =
+                    codelocal::pair::sync_agent_status(&args[1], command == "agent-status-sync")?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("agent status publication requires Unix".into())
         }
         "brain-sync" | "brain-withdraw" if args.len() == 2 => {
             let result = codelocal::pair::sync_knowledge(&args[1], command == "brain-sync")?;
