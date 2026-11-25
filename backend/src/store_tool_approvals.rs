@@ -17,6 +17,7 @@ fn approval_row(r: &tokio_postgres::Row) -> Ticket {
         created: r.get(9),
         expires: r.get(10),
         execution_intent: r.get(11),
+        native_context: r.get(12),
     }
 }
 impl AuthStore {
@@ -27,18 +28,18 @@ impl AuthStore {
         id: &str,
     ) -> Result<(Ticket, String), ApprovalFailure> {
         let c = approval_db(self.pool.get().await)?;
-        let r=approval_db(c.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,result,continuation_claimed_at FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
+        let r=approval_db(c.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context,result,continuation_claimed_at FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
         let t = approval_row(&r);
         if t.state != "consumed"
             || !t.execution_intent
             || t.digest != t.digest_for(user)
             || t.expires <= now_millis()
-            || r.get::<_, Option<i64>>(13).is_some()
+            || r.get::<_, Option<i64>>(14).is_some()
         {
             return Err(ApprovalFailure::Conflict);
         }
         let result: String = r
-            .get::<_, Option<String>>(12)
+            .get::<_, Option<String>>(13)
             .ok_or(ApprovalFailure::Storage)?;
         Ok((t, result))
     }
@@ -59,7 +60,7 @@ impl AuthStore {
         }
         let mut c = approval_db(self.pool.get().await)?;
         let tx = approval_db(c.transaction().await)?;
-        let row=approval_db(tx.query_opt("SELECT id FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state='consumed' AND execution_intent AND result=$5 AND continuation_claimed_at IS NULL AND expires_at>$6 FOR UPDATE",&[&user,&t.session,&t.id,&t.digest,&result,&now_millis()]).await)?.ok_or(ApprovalFailure::Conflict)?;
+        let row=approval_db(tx.query_opt("SELECT id FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state='consumed' AND execution_intent AND result=$5 AND continuation_claimed_at IS NULL AND expires_at>$6 AND native_context IS NOT DISTINCT FROM $7 FOR UPDATE",&[&user,&t.session,&t.id,&t.digest,&result,&now_millis(),&t.native_context]).await)?.ok_or(ApprovalFailure::Conflict)?;
         let _: String = row.get(0);
         let selection =
             crate::model_router::Selection::parse(&t.model).ok_or(ApprovalFailure::Scope)?;
@@ -110,7 +111,7 @@ impl AuthStore {
     ) -> Result<(Ticket, serde_json::Value), ApprovalFailure> {
         let mut c = approval_db(self.pool.get().await)?;
         let tx = approval_db(c.transaction().await)?;
-        let row=approval_db(tx.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3 FOR UPDATE",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
+        let row=approval_db(tx.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3 FOR UPDATE",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
         let t = approval_row(&row);
         if !t.execution_intent
             || t.state != "approved"
@@ -149,7 +150,7 @@ impl AuthStore {
             .collect();
         let result = crate::chat_approvals::metadata_result(user, &t, &rows)?;
         let value = serde_json::from_str(&result).map_err(|_| ApprovalFailure::Storage)?;
-        let row=approval_db(tx.query_opt("UPDATE codelocal_beta_tool_approvals SET state='consumed',result=$5 WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state='approved' AND execution_intent AND expires_at>$6 RETURNING id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent",&[&user,&session,&id,&digest,&result,&now_millis()]).await)?.ok_or(ApprovalFailure::Conflict)?;
+        let row=approval_db(tx.query_opt("UPDATE codelocal_beta_tool_approvals SET state='consumed',result=$5 WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state='approved' AND execution_intent AND expires_at>$6 RETURNING id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context",&[&user,&session,&id,&digest,&result,&now_millis()]).await)?.ok_or(ApprovalFailure::Conflict)?;
         let ticket = approval_row(&row);
         approval_db(tx.commit().await)?;
         Ok((ticket, value))
@@ -193,7 +194,7 @@ impl AuthStore {
         if count >= QUOTA {
             return Err(ApprovalFailure::Limit);
         }
-        let n=approval_db(tx.execute("INSERT INTO codelocal_beta_tool_approvals(user_id,id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$11,$12) ON CONFLICT DO NOTHING",&[&user,&t.id,&t.session,&t.request,&t.proposal,&t.digest,&t.model,&t.endpoint,&t.target,&t.created,&t.expires,&t.execution_intent]).await)?;
+        let n=approval_db(tx.execute("INSERT INTO codelocal_beta_tool_approvals(user_id,id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$11,$12,$13) ON CONFLICT DO NOTHING",&[&user,&t.id,&t.session,&t.request,&t.proposal,&t.digest,&t.model,&t.endpoint,&t.target,&t.created,&t.expires,&t.execution_intent,&t.native_context]).await)?;
         if n != 1 {
             return Err(ApprovalFailure::Conflict);
         }
@@ -207,7 +208,7 @@ impl AuthStore {
         id: &str,
     ) -> Result<Ticket, ApprovalFailure> {
         let c = approval_db(self.pool.get().await)?;
-        let r=approval_db(c.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
+        let r=approval_db(c.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
         Ok(approval_row(&r))
     }
     pub(crate) async fn decide_tool_ticket(
@@ -226,7 +227,7 @@ impl AuthStore {
             return Err(ApprovalFailure::Conflict);
         }
         let c = approval_db(self.pool.get().await)?;
-        let r=approval_db(c.query_opt("UPDATE codelocal_beta_tool_approvals SET state=$6 WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state=$5 AND expires_at>$7 RETURNING id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent",&[&user,&session,&t.id,&t.digest,&t.state,&next,&now_millis()]).await)?.ok_or(ApprovalFailure::Conflict)?;
+        let r=approval_db(c.query_opt("UPDATE codelocal_beta_tool_approvals SET state=$6 WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state=$5 AND expires_at>$7 RETURNING id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context",&[&user,&session,&t.id,&t.digest,&t.state,&next,&now_millis()]).await)?.ok_or(ApprovalFailure::Conflict)?;
         Ok(approval_row(&r))
     }
 }

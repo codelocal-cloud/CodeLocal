@@ -87,7 +87,14 @@ async fn prepare(
         return Err(Failure::Scope);
     }
     let url = provider_transport::endpoint(s).map_err(|_| Failure::Scope)?;
-    let body = payload(s, &route.model, &result)?;
+    let body = if ticket.native_context.is_some() {
+        if !crate::chat_native::enabled() {
+            return Err(Failure::Scope);
+        }
+        crate::chat_native::payload(s, &route.model, &ticket, &result)?
+    } else {
+        payload(s, &route.model, &result)?
+    };
     let digest = consent_digest(&ticket, route.snapshot.revision, &url, &body);
     Ok(Prepared {
         ticket,
@@ -125,7 +132,7 @@ pub async fn preview(
     {
         Ok(Ok(p)) => ai_providers::response(
             StatusCode::OK,
-            json!({"approvalId":p.ticket.id,"proposalDigest":p.ticket.digest,"consentDigest":p.digest,"destination":p.url.as_str(),"payload":p.body,"expiresAt":p.ticket.expires,"requiresExplicitShareConsent":true,"mode":"stateless_metadata_synthesis","nativeConversationResumed":false,"providerForwarded":false}),
+            json!({"approvalId":p.ticket.id,"proposalDigest":p.ticket.digest,"consentDigest":p.digest,"destination":p.url.as_str(),"payload":p.body,"expiresAt":p.ticket.expires,"requiresExplicitShareConsent":true,"mode":if p.ticket.native_context.is_some(){"native_single_tool"}else{"stateless_metadata_synthesis"},"nativeConversationResumed":false,"nativeContextIncluded":p.ticket.native_context.is_some(),"providerForwarded":false}),
         ),
         Ok(Err(e)) => e.response(),
         Err(_) => Failure::Storage.response(),
@@ -339,7 +346,7 @@ pub async fn send(
     };
     ai_providers::response(
         StatusCode::OK,
-        json!({"reply":reply,"providerForwarded":true,"shareClaimed":true,"retryAllowed":false,"nativeConversationResumed":false,"mode":"stateless_metadata_synthesis","usageRecorded":usage_recorded,"truncated":decoder.truncated(),"toolCallsExecuted":0}),
+        json!({"reply":reply,"providerForwarded":true,"shareClaimed":true,"retryAllowed":false,"nativeConversationResumed":p.ticket.native_context.is_some(),"mode":if p.ticket.native_context.is_some(){"native_single_tool"}else{"stateless_metadata_synthesis"},"usageRecorded":usage_recorded,"truncated":decoder.truncated(),"toolCallsExecuted":0}),
     )
 }
 #[cfg(test)]
@@ -394,6 +401,7 @@ mod tests {
             created: 1,
             expires: 2,
             execution_intent: true,
+            native_context: None,
         };
         let url = url::Url::parse("https://example.com/v1/responses").unwrap();
         let b = json!({"data":"one"});

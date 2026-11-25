@@ -300,6 +300,18 @@ impl Collector {
         }
         Ok(true)
     }
+    pub(crate) fn native_call(&self) -> Option<crate::chat_native::Call> {
+        let p = self.call.as_ref()?;
+        if !p.closed || p.index != 0 {
+            return None;
+        }
+        Some(crate::chat_native::Call {
+            call_id: p.id.clone(),
+            item_id: p.item_id.clone(),
+            name: p.name.clone(),
+            arguments: p.args.clone(),
+        })
+    }
     pub fn proposal(&self) -> Result<Option<Proposal>, ProbeError> {
         let Some(p) = &self.call else {
             return Ok(None);

@@ -1196,6 +1196,7 @@ mod tests {
                 created: expires - 120_000,
                 expires,
                 execution_intent: false,
+                native_context: None,
             };
             t.digest = t.digest_for(&user_id);
             t
@@ -1309,6 +1310,17 @@ mod tests {
         ));
         let mut executable = fixture_ticket(&"1".repeat(64), now_millis() + 120_000);
         executable.execution_intent = true;
+        executable.native_context = crate::chat_native::Context::capture(
+            "chat_completions",
+            "Fixture original prompt",
+            crate::chat_native::Call {
+                call_id: "fixture_call".into(),
+                item_id: None,
+                name: "workspace_list".into(),
+                arguments: "{}".into(),
+            },
+        );
+        assert!(executable.native_context.is_some());
         executable.target = crate::chat_approvals::list_target(&user_id);
         executable.digest = executable.digest_for(&user_id);
         store
@@ -1404,6 +1416,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(share_result, stored);
+        assert_eq!(share_ticket.native_context, executable.native_context);
         assert!(matches!(
             store
                 .continuation_snapshot(&guest_id, &approval_session, &consumed.id)

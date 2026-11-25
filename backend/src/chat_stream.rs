@@ -58,7 +58,13 @@ pub struct ChatQuery {
 }
 impl ChatInput {
     fn tool_preview(&self) -> bool {
-        self.mode.as_deref() == Some("tool_preview")
+        matches!(
+            self.mode.as_deref(),
+            Some("tool_preview" | "tool_preview_native")
+        )
+    }
+    fn native_preview(&self) -> bool {
+        self.mode.as_deref() == Some("tool_preview_native")
     }
     fn valid(&self) -> bool {
         chat_threads::valid_request_id(&self.request_id)
@@ -176,6 +182,7 @@ struct StreamState {
     user_text: String,
     assistant_text: String,
     tool_preview: bool,
+    native_preview: bool,
     approval_context: Option<crate::chat_approvals::PreviewContext>,
     _permit: SemaphorePermit<'static>,
 }
@@ -258,10 +265,24 @@ async fn next_event(mut state: StreamState) -> (Event, Option<StreamState>) {
             } else {
                 false
             };
+            let native_context = if state.native_preview && proposal.is_some() {
+                match state.decoder.native_context(&state.user_text) {
+                    Some(c) => Some(c),
+                    None => return (sse_error("native_tool_context_unsupported"), None),
+                }
+            } else {
+                None
+            };
             let approval = match (&state.approval_context, &proposal) {
                 (Some(ctx), Some(p)) => match tokio::time::timeout(
                     Duration::from_secs(5),
-                    crate::chat_approvals::issue(ctx, &state.user, &state.event_id, p),
+                    crate::chat_approvals::issue(
+                        ctx,
+                        &state.user,
+                        &state.event_id,
+                        p,
+                        native_context,
+                    ),
                 )
                 .await
                 {
@@ -315,6 +336,13 @@ pub async fn chat(
         return error(StatusCode::SERVICE_UNAVAILABLE, "beta_chat_stream_disabled");
     }
     let tool_preview = input.tool_preview();
+    let native_preview = input.native_preview();
+    if native_preview && !crate::chat_native::enabled() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "beta_native_tool_context_disabled",
+        );
+    }
     if tool_preview && std::env::var("CODELOCAL_BETA_TOOL_PREVIEW").as_deref() != Ok("1") {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -489,6 +517,7 @@ pub async fn chat(
         user_text: input.message,
         assistant_text: String::new(),
         tool_preview,
+        native_preview,
         approval_context,
         _permit: permit,
     };

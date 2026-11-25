@@ -50,6 +50,7 @@ pub(crate) struct Decoder {
     done: bool,
     usage: Option<Usage>,
     tools_enabled: bool,
+    native_unsupported: bool,
     tools: crate::chat_tools::Collector,
 }
 impl Decoder {
@@ -68,6 +69,7 @@ impl Decoder {
             done: false,
             usage: None,
             tools_enabled: false,
+            native_unsupported: false,
             tools: Default::default(),
         }
     }
@@ -75,6 +77,12 @@ impl Decoder {
         let mut d = Self::new(protocol);
         d.tools_enabled = true;
         d
+    }
+    pub(crate) fn native_context(&self, prompt: &str) -> Option<String> {
+        if !self.done || self.native_unsupported || self.text != 0 {
+            return None;
+        }
+        crate::chat_native::Context::capture(&self.protocol, prompt, self.tools.native_call()?)
     }
     pub fn proposal(&self) -> Result<Option<crate::chat_tools::Proposal>, ProbeError> {
         if !self.done {
@@ -201,6 +209,13 @@ impl Decoder {
                 }
                 let c = &choices[0];
                 let d = &c["delta"];
+                if d.as_object().is_none_or(|o| {
+                    o.iter().any(|(k, v)| {
+                        !matches!(k.as_str(), "role" | "content" | "tool_calls") && !v.is_null()
+                    })
+                }) {
+                    self.native_unsupported = true;
+                }
                 if d.get("function_call").is_some_and(|x| !x.is_null()) {
                     return Err(ProbeError::Response);
                 }
@@ -236,6 +251,27 @@ impl Decoder {
                 let kind = v["type"].as_str().ok_or(ProbeError::Response)?;
                 if !event.is_empty() && event != kind {
                     return Err(ProbeError::Response);
+                }
+                if kind.starts_with("response.reasoning")
+                    || (matches!(
+                        kind,
+                        "response.output_item.added" | "response.output_item.done"
+                    ) && v["item"]["type"] != "function_call")
+                    || matches!(
+                        kind,
+                        "response.content_part.added"
+                            | "response.content_part.done"
+                            | "response.output_text.done"
+                    )
+                {
+                    self.native_unsupported = true;
+                }
+                if kind == "response.completed"
+                    && v["response"]["output"]
+                        .as_array()
+                        .is_none_or(|a| a.len() != 1 || a[0]["type"] != "function_call")
+                {
+                    self.native_unsupported = true;
                 }
                 if self.tools_enabled && self.tools.responses(kind, &v)? {
                     return Ok(None);
@@ -283,6 +319,12 @@ impl Decoder {
                 let kind = v["type"].as_str().ok_or(ProbeError::Response)?;
                 if !event.is_empty() && event != kind {
                     return Err(ProbeError::Response);
+                }
+                if (kind == "content_block_start" && v["content_block"]["type"] != "tool_use")
+                    || (kind == "content_block_delta" && v["delta"]["type"] != "input_json_delta")
+                    || (kind == "content_block_stop" && v["index"] != 0)
+                {
+                    self.native_unsupported = true;
                 }
                 if self.tools_enabled && self.tools.anthropic(kind, &v)? {
                     if self.finish {
@@ -450,6 +492,13 @@ mod tests {
             serde_json::to_value(d.proposal().unwrap().unwrap()).unwrap(),
             json!({"callId":"call_1","name":"workspace_info","arguments":{"workspaceKey":"dev::workspace"}})
         );
+        let raw = d.native_context("original prompt").unwrap();
+        let context: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(context["prompt"], "original prompt");
+        assert_eq!(
+            context["call"]["arguments"],
+            r#"{"workspaceKey":"dev::workspace"}"#
+        );
         let mut normal = Decoder::new("chat_completions");
         assert_eq!(frame(&mut normal, &first), Err(ProbeError::Response));
     }
@@ -480,6 +529,9 @@ mod tests {
             } else {
                 assert_eq!(result, Ok(Some(Item::Done)));
                 assert_eq!(d.proposal().unwrap().unwrap().call_id, "call_1");
+                let raw: Value =
+                    serde_json::from_str(&d.native_context("question").unwrap()).unwrap();
+                assert_eq!(raw["call"]["itemId"], "fc_1");
             }
         }
     }
@@ -508,9 +560,47 @@ mod tests {
                     Ok(Some(Item::Done))
                 );
                 assert_eq!(d.proposal().unwrap().unwrap().call_id, "toolu_1");
+                assert!(d.native_context("question").is_some());
             } else {
                 assert_eq!(stop, Err(ProbeError::Response));
             }
+        }
+    }
+    #[test]
+    fn native_capture_rejects_mixed_or_reasoning_content() {
+        use serde_json::json;
+        for delta in [
+            json!({"reasoning_content":"not retained"}),
+            json!({"content":"mixed text"}),
+        ] {
+            let mut d = Decoder::with_tools("chat_completions");
+            d.push(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"index":0,"delta":delta}]})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            while d.next().unwrap().is_some() {}
+            assert_eq!(
+                frame(
+                    &mut d,
+                    &json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"workspace_list","arguments":"{}"}}]}}]})
+                ),
+                Ok(None)
+            );
+            assert_eq!(
+                frame(
+                    &mut d,
+                    &json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+                ),
+                Ok(None)
+            );
+            d.push(b"data: [DONE]\n\n").unwrap();
+            assert_eq!(d.next(), Ok(Some(Item::Done)));
+            assert!(d.proposal().unwrap().is_some());
+            assert!(d.native_context("question").is_none());
         }
     }
     #[test]

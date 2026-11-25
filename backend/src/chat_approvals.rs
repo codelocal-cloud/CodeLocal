@@ -55,13 +55,14 @@ pub(crate) struct Ticket {
     pub created: i64,
     pub expires: i64,
     pub execution_intent: bool,
+    pub native_context: Option<String>,
 }
 fn hash(parts: &[&str]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(parts).expect("strings")))
 }
 impl Ticket {
     pub fn digest_for(&self, user: &str) -> String {
-        hash(&[
+        let base = hash(&[
             if self.execution_intent {
                 "beta-tool-execution-v1"
             } else {
@@ -77,12 +78,16 @@ impl Ticket {
             &self.target,
             &self.created.to_string(),
             &self.expires.to_string(),
-        ])
+        ]);
+        match &self.native_context {
+            Some(raw) => hash(&["beta-native-context-v1", &base, raw]),
+            None => base,
+        }
     }
     fn report(&self) -> Value {
         json!({"approvalId":self.id,"proposalDigest":self.digest,"proposal":serde_json::from_str::<Value>(&self.proposal).unwrap_or(Value::Null),
             "model":self.model,"state":if self.expires<=now_millis(){"expired"}else{&self.state},
-            "expiresAt":self.expires,"executionStarted":self.state=="consumed","executionAvailable":self.execution_intent&&self.state=="approved"&&self.expires>now_millis()&&execution_enabled(),"decisionOnly":!self.execution_intent,"executionIntent":self.execution_intent})
+            "expiresAt":self.expires,"executionStarted":self.state=="consumed","executionAvailable":self.execution_intent&&self.state=="approved"&&self.expires>now_millis()&&execution_enabled(),"decisionOnly":!self.execution_intent,"executionIntent":self.execution_intent,"nativeContextRetained":self.native_context.is_some()})
     }
     pub(crate) fn action(&self) -> Result<Action, Failure> {
         #[derive(Deserialize)]
@@ -157,6 +162,7 @@ pub(crate) async fn issue(
     user: &str,
     request: &str,
     proposal: &Proposal,
+    native_context: Option<String>,
 ) -> Result<Option<Value>, Failure> {
     if !enabled() {
         return Ok(None);
@@ -172,6 +178,9 @@ pub(crate) async fn issue(
         .await
         .map_err(|_| Failure::Scope)?;
     if crate::chat_threads::binding(&route.snapshot.provider.settings) != ctx.endpoint {
+        return Err(Failure::Scope);
+    }
+    if native_context.is_some() && !crate::chat_native::enabled() {
         return Err(Failure::Scope);
     }
     let target = target(&store, user, &proposal.action).await?;
@@ -191,6 +200,7 @@ pub(crate) async fn issue(
         created,
         expires: created + TTL,
         execution_intent: execution_enabled(),
+        native_context,
     };
     t.digest = t.digest_for(user);
     store.insert_tool_ticket(user, &t).await?;
@@ -417,6 +427,7 @@ mod tests {
             created: 1,
             expires: 2,
             execution_intent: true,
+            native_context: None,
         };
         let mut rows: Vec<_> = (0..35)
             .map(|n| crate::store::WorkspaceRow {
@@ -516,6 +527,7 @@ mod tests {
             created: 1,
             expires: 2,
             execution_intent: false,
+            native_context: None,
         };
         let d = t.digest_for("user");
         assert!(digest_valid(&d));

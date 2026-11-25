@@ -8,6 +8,7 @@ mod auth;
 mod auth_session;
 mod chat_approvals;
 mod chat_continuation;
+mod chat_native;
 mod chat_stream;
 mod chat_threads;
 mod chat_tools;
