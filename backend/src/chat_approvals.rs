@@ -1,4 +1,4 @@
-//! Short-lived exact tool decisions. No execution or provider continuation.
+//! Short-lived exact tool decisions and opt-in one-use metadata execution.
 use crate::{
     ai_providers,
     auth::AuthConfig,
@@ -54,6 +54,7 @@ pub(crate) struct Ticket {
     pub state: String,
     pub created: i64,
     pub expires: i64,
+    pub execution_intent: bool,
 }
 fn hash(parts: &[&str]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(parts).expect("strings")))
@@ -61,7 +62,11 @@ fn hash(parts: &[&str]) -> String {
 impl Ticket {
     pub fn digest_for(&self, user: &str) -> String {
         hash(&[
-            "beta-tool-approval-v1",
+            if self.execution_intent {
+                "beta-tool-execution-v1"
+            } else {
+                "beta-tool-approval-v1"
+            },
             user,
             &self.id,
             &self.session,
@@ -77,9 +82,9 @@ impl Ticket {
     fn report(&self) -> Value {
         json!({"approvalId":self.id,"proposalDigest":self.digest,"proposal":serde_json::from_str::<Value>(&self.proposal).unwrap_or(Value::Null),
             "model":self.model,"state":if self.expires<=now_millis(){"expired"}else{&self.state},
-            "expiresAt":self.expires,"executionStarted":false,"executionAvailable":false,"decisionOnly":true})
+            "expiresAt":self.expires,"executionStarted":self.state=="consumed","executionAvailable":self.execution_intent&&self.state=="approved"&&self.expires>now_millis()&&execution_enabled(),"decisionOnly":!self.execution_intent,"executionIntent":self.execution_intent})
     }
-    fn action(&self) -> Result<Action, Failure> {
+    pub(crate) fn action(&self) -> Result<Action, Failure> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Raw {
@@ -96,7 +101,7 @@ impl Ticket {
 }
 async fn target(store: &AuthStore, user: &str, action: &Action) -> Result<String, Failure> {
     match action {
-        Action::List(_) => Ok(hash(&["account-metadata-list-v1", user])),
+        Action::List(_) => Ok(list_target(user)),
         Action::Info(info) => {
             let rows = store
                 .list_workspace_catalog(user)
@@ -106,7 +111,10 @@ async fn target(store: &AuthStore, user: &str, action: &Action) -> Result<String
         }
     }
 }
-fn registered_target(
+pub(crate) fn list_target(user: &str) -> String {
+    hash(&["account-metadata-list-v1", user])
+}
+pub(crate) fn registered_target(
     user: &str,
     key: &str,
     rows: &[crate::store::WorkspaceRow],
@@ -133,6 +141,9 @@ fn enabled() -> bool {
     std::env::var("CODELOCAL_BETA_CHAT_STREAM").as_deref() == Ok("1")
         && std::env::var("CODELOCAL_BETA_TOOL_PREVIEW").as_deref() == Ok("1")
         && std::env::var("CODELOCAL_BETA_TOOL_APPROVALS").as_deref() == Ok("1")
+}
+fn execution_enabled() -> bool {
+    enabled() && std::env::var("CODELOCAL_BETA_TOOL_EXECUTION").as_deref() == Ok("1")
 }
 pub(crate) struct PreviewContext {
     pub config: AuthConfig,
@@ -179,6 +190,7 @@ pub(crate) async fn issue(
         state: "pending".into(),
         created,
         expires: created + TTL,
+        execution_intent: execution_enabled(),
     };
     t.digest = t.digest_for(user);
     store.insert_tool_ticket(user, &t).await?;
@@ -278,15 +290,165 @@ pub async fn decide(
             return Failure::Scope.response();
         }
     }
-    // A decision is not a dispatch. Future execution must revalidate scope and atomically consume.
+    // A decision is not a dispatch. The separate execute route revalidates scope and consumes atomically.
     match store.decide_tool_ticket(&user, &session, &t, next).await {
         Ok(t) => ai_providers::response(StatusCode::OK, t.report()),
         Err(e) => e.response(),
     }
 }
+const MAX_RESULT_ROWS: usize = 32;
+const MAX_RESULT_BYTES: usize = 32768;
+pub(crate) fn metadata_result(
+    user: &str,
+    t: &Ticket,
+    rows: &[crate::store::WorkspaceRow],
+) -> Result<String, Failure> {
+    if rows.len() >= 1000 {
+        return Err(Failure::Scope);
+    }
+    let action = t.action()?;
+    let mut entries: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.managed && !r.system_app)
+        .collect();
+    entries.sort_by(|a, b| (&a.device_id, &a.workspace_id).cmp(&(&b.device_id, &b.workspace_id)));
+    if entries
+        .windows(2)
+        .any(|w| w[0].device_id == w[1].device_id && w[0].workspace_id == w[1].workspace_id)
+    {
+        return Err(Failure::Scope);
+    }
+    let row_json = |r: &crate::store::WorkspaceRow| json!({"workspaceKey":format!("{}::{}",r.device_id,r.workspace_id),"workspaceName":r.workspace_name,"deviceName":r.device_name});
+    let value = match action {
+        Action::List(_) => {
+            if t.target != list_target(user) {
+                return Err(Failure::Scope);
+            }
+            let truncated = entries.len() > MAX_RESULT_ROWS;
+            let items: Vec<_> = entries
+                .into_iter()
+                .take(MAX_RESULT_ROWS)
+                .map(row_json)
+                .collect();
+            json!({"coverage":"registered_metadata_only","remoteExecutionAvailable":false,"items":items,"truncated":truncated})
+        }
+        Action::Info(info) => {
+            if registered_target(user, &info.workspace_key, rows)? != t.target {
+                return Err(Failure::Scope);
+            }
+            let row = entries
+                .into_iter()
+                .find(|r| format!("{}::{}", r.device_id, r.workspace_id) == info.workspace_key)
+                .ok_or(Failure::Scope)?;
+            json!({"coverage":"registered_metadata_only","remoteExecutionAvailable":false,"workspace":row_json(row),"truncated":false})
+        }
+    };
+    let result = serde_json::to_string(&value).map_err(|_| Failure::Storage)?;
+    if result.len() > MAX_RESULT_BYTES {
+        return Err(Failure::Limit);
+    }
+    Ok(result)
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Execute {
+    proposal_digest: String,
+}
+pub async fn execute(
+    State(config): State<AuthConfig>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Execute>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let (store, user, session) = match ai_providers::account_session(&config, &headers, true).await
+    {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let Ok(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_tool_execution");
+    };
+    if !ai_providers::valid_id(&id) || !digest_valid(&body.proposal_digest) {
+        return error(StatusCode::BAD_REQUEST, "invalid_tool_execution");
+    }
+    if !execution_enabled() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "beta_tool_execution_disabled",
+        );
+    }
+    match store.rate_limit("beta-tool-execution", &user, 30, 60).await {
+        Ok(true) => {}
+        Ok(false) => return Failure::Limit.response(),
+        Err(_) => return Failure::Storage.response(),
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.execute_metadata_ticket(&user, &session, &id, &body.proposal_digest),
+    )
+    .await
+    {
+        Ok(Ok((t, result))) => ai_providers::response(
+            StatusCode::OK,
+            json!({"approval":t.report(),"result":result,"providerForwarded":false,"localRuntimeInvoked":false}),
+        ),
+        Ok(Err(e)) => e.response(),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tool_execution_outcome_unknown",
+        ),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_projection_is_bounded_and_never_exposes_credentials() {
+        let mut t = Ticket {
+            id: "id".into(),
+            session: "session".into(),
+            request: "request".into(),
+            proposal: r#"{"callId":"call_1","name":"workspace_list","arguments":{}}"#.into(),
+            digest: String::new(),
+            model: "model".into(),
+            endpoint: "endpoint".into(),
+            target: list_target("user"),
+            state: "approved".into(),
+            created: 1,
+            expires: 2,
+            execution_intent: true,
+        };
+        let mut rows: Vec<_> = (0..35)
+            .map(|n| crate::store::WorkspaceRow {
+                credential_id: "private-credential".into(),
+                device_id: "device".into(),
+                device_name: "Device".into(),
+                workspace_id: format!("ws-{n:02}"),
+                workspace_name: "Project".into(),
+                managed: false,
+                system_app: false,
+                last_seen_at: 0,
+            })
+            .collect();
+        rows[0].managed = true;
+        let raw = metadata_result("user", &t, &rows).unwrap();
+        assert!(!raw.contains("private-credential"));
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 32);
+        assert_eq!(v["items"][0]["workspaceKey"], "device::ws-01");
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["remoteExecutionAvailable"], false);
+        assert_eq!(metadata_result("other", &t, &rows), Err(Failure::Scope));
+        t.proposal=r#"{"callId":"call_1","name":"workspace_info","arguments":{"workspaceKey":"device::ws-01"}}"#.into();
+        t.target = registered_target("user", "device::ws-01", &rows).unwrap();
+        let v: Value = serde_json::from_str(&metadata_result("user", &t, &rows).unwrap()).unwrap();
+        assert_eq!(v["workspace"]["workspaceKey"], "device::ws-01");
+        rows[1].credential_id = "replacement".into();
+        assert_eq!(metadata_result("user", &t, &rows), Err(Failure::Scope));
+        rows[1].credential_id = "private-credential".into();
+        rows[1].workspace_name = "x".repeat(32768);
+        assert_eq!(metadata_result("user", &t, &rows), Err(Failure::Limit));
+    }
     #[test]
     fn target_scope_rejects_missing_ambiguous_and_managed_and_binds_device_credential() {
         let mut row = crate::store::WorkspaceRow {
@@ -335,7 +497,7 @@ mod tests {
         assert_eq!(transition("pending", "approve"), Some("approved"));
         assert_eq!(transition("pending", "deny"), Some("denied"));
         assert_eq!(transition("approved", "revoke"), Some("revoked"));
-        for state in ["approved", "denied", "revoked", "expired"] {
+        for state in ["approved", "denied", "revoked", "expired", "consumed"] {
             assert!(transition(state, "approve").is_none());
         }
     }
@@ -353,11 +515,15 @@ mod tests {
             state: "pending".into(),
             created: 1,
             expires: 2,
+            execution_intent: false,
         };
         let d = t.digest_for("user");
         assert!(digest_valid(&d));
         assert_ne!(d, t.digest_for("other"));
         assert!(t.action().is_ok());
+        t.execution_intent = true;
+        assert_ne!(d, t.digest_for("user"));
+        t.execution_intent = false;
         t.session = "other".into();
         assert_ne!(d, t.digest_for("user"));
         t.session = "session".into();
@@ -375,14 +541,14 @@ mod tests {
             admin_emails: vec![],
             mailer: None,
         });
-        for method in ["GET", "POST"] {
+        for (method, suffix) in [("GET", ""), ("POST", ""), ("POST", "/execute")] {
             let r = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method(method)
                         .uri(format!(
-                            "/api/v1/dashboard/chat/approvals/{}",
+                            "/api/v1/dashboard/chat/approvals/{}{suffix}",
                             "a".repeat(32)
                         ))
                         .header("content-type", "application/json")

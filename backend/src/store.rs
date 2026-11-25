@@ -1195,6 +1195,7 @@ mod tests {
                 state: "pending".into(),
                 created: expires - 120_000,
                 expires,
+                execution_intent: false,
             };
             t.digest = t.digest_for(&user_id);
             t
@@ -1295,6 +1296,115 @@ mod tests {
             _ => panic!("expected exactly one decision"),
         };
         assert_eq!(approved.state, "approved");
+        assert!(matches!(
+            store
+                .execute_metadata_ticket(
+                    &user_id,
+                    &approval_session,
+                    &approved.id,
+                    &approved.digest
+                )
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
+        let mut executable = fixture_ticket(&"1".repeat(64), now_millis() + 120_000);
+        executable.execution_intent = true;
+        executable.target = crate::chat_approvals::list_target(&user_id);
+        executable.digest = executable.digest_for(&user_id);
+        store
+            .insert_tool_ticket(&user_id, &executable)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .execute_metadata_ticket(
+                    &user_id,
+                    &approval_session,
+                    &executable.id,
+                    &executable.digest
+                )
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
+        let executable = store
+            .decide_tool_ticket(&user_id, &approval_session, &executable, "approved")
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .execute_metadata_ticket(
+                    &guest_id,
+                    &approval_session,
+                    &executable.id,
+                    &executable.digest
+                )
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        assert!(matches!(
+            store
+                .execute_metadata_ticket(
+                    &user_id,
+                    &"0".repeat(64),
+                    &executable.id,
+                    &executable.digest
+                )
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        assert!(matches!(
+            store
+                .execute_metadata_ticket(
+                    &user_id,
+                    &approval_session,
+                    &executable.id,
+                    &"2".repeat(64)
+                )
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
+        let (one, two) = tokio::join!(
+            store.execute_metadata_ticket(
+                &user_id,
+                &approval_session,
+                &executable.id,
+                &executable.digest
+            ),
+            store.execute_metadata_ticket(
+                &user_id,
+                &approval_session,
+                &executable.id,
+                &executable.digest
+            )
+        );
+        let (consumed, result) = match (one, two) {
+            (Ok(v), Err(crate::chat_approvals::Failure::Conflict))
+            | (Err(crate::chat_approvals::Failure::Conflict), Ok(v)) => v,
+            _ => panic!("expected exactly one committed metadata execution"),
+        };
+        assert_eq!(consumed.state, "consumed");
+        assert_eq!(result["coverage"], "registered_metadata_only");
+        assert_eq!(result["remoteExecutionAvailable"], false);
+        let db = store.pool.get().await.unwrap();
+        let stored: String = db
+            .query_one(
+                "SELECT result FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND id=$2",
+                &[&user_id, &consumed.id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            result
+        );
+        drop(db);
+        assert!(matches!(
+            store
+                .decide_tool_ticket(&user_id, &approval_session, &executable, "revoked")
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
         let revoked = store
             .decide_tool_ticket(&user_id, &approval_session, &approved, "revoked")
             .await
