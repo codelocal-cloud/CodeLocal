@@ -178,6 +178,10 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
             get(chat_approvals::status).post(chat_approvals::decide),
         )
         .route(
+            "/api/v1/dashboard/chat/approvals/{id}/result",
+            get(chat_approvals::recover_result),
+        )
+        .route(
             "/api/v1/dashboard/chat/approvals/{id}/execute",
             axum::routing::post(chat_approvals::execute),
         )

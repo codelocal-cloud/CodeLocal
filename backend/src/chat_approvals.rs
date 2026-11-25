@@ -229,6 +229,83 @@ fn transition(state: &str, decision: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+pub(crate) struct Receipt {
+    pub ticket: Ticket,
+    pub result: Option<String>,
+    pub claimed_at: Option<i64>,
+}
+impl Receipt {
+    fn report(&self, now: i64) -> Value {
+        let mut v = self.ticket.report();
+        v["resultStored"] = json!(self.result.is_some());
+        v["resultRetrievalEligible"] = json!(self.result.is_some() && self.ticket.expires > now);
+        v["shareState"] = json!(if self.claimed_at.is_some() {
+            "claimed_outcome_unknown"
+        } else {
+            "not_claimed"
+        });
+        v["shareClaimedAt"] = json!(self.claimed_at);
+        v["providerReceiptVerified"] = json!(false);
+        v["providerReplyStored"] = json!(false);
+        v["automaticRetryAllowed"] = json!(false);
+        v
+    }
+    fn recover(
+        &self,
+        user: &str,
+        rows: &[crate::store::WorkspaceRow],
+        now: i64,
+    ) -> Result<Value, Failure> {
+        if self.ticket.expires <= now
+            || self.ticket.state != "consumed"
+            || !self.ticket.execution_intent
+        {
+            return Err(Failure::Conflict);
+        }
+        let raw = self.result.as_deref().ok_or(Failure::Storage)?;
+        if crate::chat_native::loop_step(self.ticket.native_context.as_deref())?.is_some() {
+            return Err(Failure::Scope);
+        }
+        if metadata_result(user, &self.ticket, rows)? != raw {
+            return Err(Failure::Scope);
+        }
+        let result: Value = serde_json::from_str(raw).map_err(|_| Failure::Storage)?;
+        Ok(
+            json!({"approval":self.report(now),"result":result,"historicalResult":true,"currentMetadataMatched":true,"providerReceiptVerified":false,"localRuntimeInvoked":false,"automaticRetryAllowed":false}),
+        )
+    }
+}
+pub async fn recover_result(
+    State(config): State<AuthConfig>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (store, user, session) = match ai_providers::account_session(&config, &headers, true).await
+    {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    if !ai_providers::valid_id(&id) {
+        return Failure::Missing.response();
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let receipt = store.tool_receipt(&user, &session, &id).await?;
+        if receipt.ticket.state != "consumed" || receipt.ticket.expires <= now_millis() {
+            return Err(Failure::Conflict);
+        }
+        let rows = store
+            .list_workspace_catalog(&user)
+            .await
+            .map_err(|_| Failure::Storage)?;
+        receipt.recover(&user, &rows, now_millis())
+    })
+    .await;
+    match result {
+        Ok(Ok(v)) => ai_providers::response(StatusCode::OK, v),
+        Ok(Err(e)) => e.response(),
+        Err(_) => Failure::Storage.response(),
+    }
+}
 pub async fn status(
     State(config): State<AuthConfig>,
     headers: HeaderMap,
@@ -242,12 +319,15 @@ pub async fn status(
     if !ai_providers::valid_id(&id) {
         return Failure::Missing.response();
     }
-    match store.tool_ticket(&user, &session, &id).await {
-        Ok(t) if t.digest == t.digest_for(&user) => {
-            ai_providers::response(StatusCode::OK, t.report())
-        }
-        Ok(_) => Failure::Storage.response(),
-        Err(e) => e.response(),
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.tool_receipt(&user, &session, &id),
+    )
+    .await
+    {
+        Ok(Ok(r)) => ai_providers::response(StatusCode::OK, r.report(now_millis())),
+        Ok(Err(e)) => e.response(),
+        Err(_) => Failure::Storage.response(),
     }
 }
 pub async fn decide(
@@ -424,6 +504,58 @@ pub async fn execute(
 mod tests {
     use super::*;
     #[test]
+    fn receipt_does_not_claim_delivery_and_recovery_requires_fresh_scope() {
+        let t = Ticket {
+            id: "id".into(),
+            session: "session".into(),
+            request: "request".into(),
+            proposal: r#"{"callId":"call_1","name":"workspace_list","arguments":{}}"#.into(),
+            digest: String::new(),
+            model: "model".into(),
+            endpoint: "endpoint".into(),
+            target: list_target("owner"),
+            state: "consumed".into(),
+            created: 1,
+            expires: 100,
+            execution_intent: true,
+            native_context: None,
+        };
+        let result = metadata_result("owner", &t, &[]).unwrap();
+        let mut receipt = Receipt {
+            ticket: t,
+            result: Some(result),
+            claimed_at: None,
+        };
+        assert_eq!(receipt.report(50)["shareState"], "not_claimed");
+        assert_eq!(receipt.report(50)["resultRetrievalEligible"], true);
+        assert!(receipt.report(50).get("result").is_none());
+        receipt.claimed_at = Some(60);
+        let report = receipt.report(70);
+        assert_eq!(report["shareState"], "claimed_outcome_unknown");
+        assert_eq!(report["providerReceiptVerified"], false);
+        assert_eq!(report["providerReplyStored"], false);
+        assert_eq!(report["automaticRetryAllowed"], false);
+        assert!(receipt.recover("owner", &[], 70).is_ok());
+        assert_eq!(receipt.recover("owner", &[], 100), Err(Failure::Conflict));
+        assert_eq!(receipt.recover("other", &[], 70), Err(Failure::Scope));
+        let changed = crate::store::WorkspaceRow {
+            credential_id: "cred".into(),
+            device_id: "dev".into(),
+            device_name: "Device".into(),
+            workspace_id: "ws".into(),
+            workspace_name: "Changed".into(),
+            managed: false,
+            system_app: false,
+            last_seen_at: 0,
+        };
+        assert_eq!(
+            receipt.recover("owner", &[changed], 70),
+            Err(Failure::Scope)
+        );
+        receipt.ticket.state = "pending".into();
+        assert_eq!(receipt.recover("owner", &[], 70), Err(Failure::Conflict));
+    }
+    #[test]
     fn metadata_projection_is_bounded_and_never_exposes_credentials() {
         let mut t = Ticket {
             id: "id".into(),
@@ -564,7 +696,12 @@ mod tests {
             admin_emails: vec![],
             mailer: None,
         });
-        for (method, suffix) in [("GET", ""), ("POST", ""), ("POST", "/execute")] {
+        for (method, suffix) in [
+            ("GET", ""),
+            ("POST", ""),
+            ("POST", "/execute"),
+            ("GET", "/result"),
+        ] {
             let r = app
                 .clone()
                 .oneshot(

@@ -1234,6 +1234,8 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(report["state"], "pending");
+        assert_eq!(report["resultStored"], false);
+        assert_eq!(report["shareState"], "not_claimed");
         assert_eq!(report["executionAvailable"], false);
         assert!(!report.to_string().contains(&approval_session));
         let body = serde_json::json!({"decision":"deny","proposalDigest":ticket.digest});
@@ -1411,6 +1413,52 @@ mod tests {
             result
         );
         drop(db);
+        let receipt = store
+            .tool_receipt(&user_id, &approval_session, &consumed.id)
+            .await
+            .unwrap();
+        assert_eq!(receipt.result.as_deref(), Some(stored.as_str()));
+        assert!(receipt.claimed_at.is_none());
+        assert!(matches!(
+            store
+                .tool_receipt(&guest_id, &approval_session, &consumed.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        assert!(matches!(
+            store
+                .tool_receipt(&user_id, &"0".repeat(64), &consumed.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        let result_url = format!("/api/v1/dashboard/chat/approvals/{}/result", consumed.id);
+        let recovered = app
+            .clone()
+            .oneshot(provider_request(
+                "GET",
+                &result_url,
+                &origin,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let recovered: serde_json::Value =
+            serde_json::from_slice(&recovered.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(recovered["result"], result);
+        assert_eq!(recovered["providerReceiptVerified"], false);
+        let foreign = app
+            .clone()
+            .oneshot(provider_request(
+                "GET",
+                &result_url,
+                "https://foreign.example.com",
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
         let (share_ticket, share_result) = store
             .continuation_snapshot(&user_id, &approval_session, &consumed.id)
             .await
@@ -1458,6 +1506,12 @@ mod tests {
             (Ok(()), Err(crate::chat_approvals::Failure::Conflict))
                 | (Err(crate::chat_approvals::Failure::Conflict), Ok(()))
         ));
+        let receipt = store
+            .tool_receipt(&user_id, &approval_session, &consumed.id)
+            .await
+            .unwrap();
+        assert!(receipt.claimed_at.is_some());
+        assert_eq!(receipt.result.as_deref(), Some(stored.as_str()));
         assert!(matches!(
             store
                 .continuation_snapshot(&user_id, &approval_session, &consumed.id)

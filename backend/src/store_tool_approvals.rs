@@ -21,6 +21,34 @@ fn approval_row(r: &tokio_postgres::Row) -> Ticket {
     }
 }
 impl AuthStore {
+    /// Read-only receipt. Claim means permission was reserved, not proof that
+    /// the provider received a request or returned a reply.
+    pub(crate) async fn tool_receipt(
+        &self,
+        user: &str,
+        session: &str,
+        id: &str,
+    ) -> Result<crate::chat_approvals::Receipt, ApprovalFailure> {
+        let c = approval_db(self.pool.get().await)?;
+        let r=approval_db(c.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,native_context,result,continuation_claimed_at FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
+        let ticket = approval_row(&r);
+        if ticket.digest != ticket.digest_for(user) {
+            return Err(ApprovalFailure::Storage);
+        }
+        let result: Option<String> = r.get(13);
+        let claimed_at: Option<i64> = r.get(14);
+        if (ticket.state == "consumed") != result.is_some()
+            || claimed_at.is_some() && ticket.state != "consumed"
+        {
+            return Err(ApprovalFailure::Storage);
+        }
+        Ok(crate::chat_approvals::Receipt {
+            ticket,
+            result,
+            claimed_at,
+        })
+    }
+
     pub(crate) async fn continuation_snapshot(
         &self,
         user: &str,
