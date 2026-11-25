@@ -87,7 +87,7 @@ impl Ticket {
     fn report(&self) -> Value {
         json!({"approvalId":self.id,"proposalDigest":self.digest,"proposal":serde_json::from_str::<Value>(&self.proposal).unwrap_or(Value::Null),
             "model":self.model,"state":if self.expires<=now_millis(){"expired"}else{&self.state},
-            "expiresAt":self.expires,"executionStarted":self.state=="consumed","executionAvailable":self.execution_intent&&self.state=="approved"&&self.expires>now_millis()&&execution_enabled(),"decisionOnly":!self.execution_intent,"executionIntent":self.execution_intent,"nativeContextRetained":self.native_context.is_some()})
+            "expiresAt":self.expires,"executionStarted":self.state=="consumed","executionAvailable":self.execution_intent&&self.state=="approved"&&self.expires>now_millis()&&execution_enabled(),"decisionOnly":!self.execution_intent,"executionIntent":self.execution_intent,"nativeContextRetained":self.native_context.is_some(),"loopStep":crate::chat_native::loop_step(self.native_context.as_deref()).ok().flatten().map(|s|s.0),"loopMaxSteps":crate::chat_native::MAX_STEPS})
     }
     pub(crate) fn action(&self) -> Result<Action, Failure> {
         #[derive(Deserialize)]
@@ -187,6 +187,10 @@ pub(crate) async fn issue(
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| Failure::Storage)?;
     let created = now_millis();
+    if crate::chat_native::loop_step(native_context.as_deref())?.is_some() {
+        return Err(Failure::Scope);
+    }
+    let expires = created + TTL;
     let mut t = Ticket {
         id: hex::encode(bytes),
         session,
@@ -198,7 +202,7 @@ pub(crate) async fn issue(
         target,
         state: "pending".into(),
         created,
-        expires: created + TTL,
+        expires,
         execution_intent: execution_enabled(),
         native_context,
     };
@@ -313,10 +317,17 @@ pub(crate) fn metadata_result(
     t: &Ticket,
     rows: &[crate::store::WorkspaceRow],
 ) -> Result<String, Failure> {
+    project_metadata(user, &t.action()?, &t.target, rows)
+}
+pub(crate) fn project_metadata(
+    user: &str,
+    action: &Action,
+    target: &str,
+    rows: &[crate::store::WorkspaceRow],
+) -> Result<String, Failure> {
     if rows.len() >= 1000 {
         return Err(Failure::Scope);
     }
-    let action = t.action()?;
     let mut entries: Vec<_> = rows
         .iter()
         .filter(|r| !r.managed && !r.system_app)
@@ -331,7 +342,7 @@ pub(crate) fn metadata_result(
     let row_json = |r: &crate::store::WorkspaceRow| json!({"workspaceKey":format!("{}::{}",r.device_id,r.workspace_id),"workspaceName":r.workspace_name,"deviceName":r.device_name});
     let value = match action {
         Action::List(_) => {
-            if t.target != list_target(user) {
+            if target != list_target(user) {
                 return Err(Failure::Scope);
             }
             let truncated = entries.len() > MAX_RESULT_ROWS;
@@ -343,7 +354,7 @@ pub(crate) fn metadata_result(
             json!({"coverage":"registered_metadata_only","remoteExecutionAvailable":false,"items":items,"truncated":truncated})
         }
         Action::Info(info) => {
-            if registered_target(user, &info.workspace_key, rows)? != t.target {
+            if registered_target(user, &info.workspace_key, rows)? != target {
                 return Err(Failure::Scope);
             }
             let row = entries

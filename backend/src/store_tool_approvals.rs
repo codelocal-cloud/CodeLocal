@@ -90,6 +90,7 @@ impl AuthStore {
                 last_seen_at: r.get(7),
             })
             .collect();
+        crate::chat_native::validate_prior(user, t, &rows)?;
         if crate::chat_approvals::metadata_result(user, t, &rows)? != result {
             return Err(ApprovalFailure::Scope);
         }
