@@ -1399,6 +1399,58 @@ mod tests {
             result
         );
         drop(db);
+        let (share_ticket, share_result) = store
+            .continuation_snapshot(&user_id, &approval_session, &consumed.id)
+            .await
+            .unwrap();
+        assert_eq!(share_result, stored);
+        assert!(matches!(
+            store
+                .continuation_snapshot(&guest_id, &approval_session, &consumed.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        assert!(matches!(
+            store
+                .continuation_snapshot(&user_id, &"0".repeat(64), &consumed.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        let revision = route.snapshot.revision;
+        let consent = "3".repeat(64);
+        assert!(matches!(
+            store
+                .claim_continuation(
+                    &user_id,
+                    &share_ticket,
+                    &share_result,
+                    revision + 1,
+                    &consent
+                )
+                .await,
+            Err(crate::chat_approvals::Failure::Scope)
+        ));
+        assert!(matches!(
+            store
+                .claim_continuation(&user_id, &share_ticket, "{}", revision, &consent)
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
+        let (first, second) = tokio::join!(
+            store.claim_continuation(&user_id, &share_ticket, &share_result, revision, &consent),
+            store.claim_continuation(&user_id, &share_ticket, &share_result, revision, &consent)
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(()), Err(crate::chat_approvals::Failure::Conflict))
+                | (Err(crate::chat_approvals::Failure::Conflict), Ok(()))
+        ));
+        assert!(matches!(
+            store
+                .continuation_snapshot(&user_id, &approval_session, &consumed.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
         assert!(matches!(
             store
                 .decide_tool_ticket(&user_id, &approval_session, &executable, "revoked")

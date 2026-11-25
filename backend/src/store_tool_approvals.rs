@@ -20,6 +20,85 @@ fn approval_row(r: &tokio_postgres::Row) -> Ticket {
     }
 }
 impl AuthStore {
+    pub(crate) async fn continuation_snapshot(
+        &self,
+        user: &str,
+        session: &str,
+        id: &str,
+    ) -> Result<(Ticket, String), ApprovalFailure> {
+        let c = approval_db(self.pool.get().await)?;
+        let r=approval_db(c.query_opt("SELECT id,session_binding,request_id,proposal,digest,model,endpoint_binding,target_binding,state,created_at,expires_at,execution_intent,result,continuation_claimed_at FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3",&[&user,&session,&id]).await)?.ok_or(ApprovalFailure::Missing)?;
+        let t = approval_row(&r);
+        if t.state != "consumed"
+            || !t.execution_intent
+            || t.digest != t.digest_for(user)
+            || t.expires <= now_millis()
+            || r.get::<_, Option<i64>>(13).is_some()
+        {
+            return Err(ApprovalFailure::Conflict);
+        }
+        let result: String = r
+            .get::<_, Option<String>>(12)
+            .ok_or(ApprovalFailure::Storage)?;
+        Ok((t, result))
+    }
+    pub(crate) async fn claim_continuation(
+        &self,
+        user: &str,
+        t: &Ticket,
+        result: &str,
+        revision: i64,
+        consent: &str,
+    ) -> Result<(), ApprovalFailure> {
+        if t.state != "consumed"
+            || !t.execution_intent
+            || t.digest != t.digest_for(user)
+            || !crate::chat_approvals::digest_valid(consent)
+        {
+            return Err(ApprovalFailure::Conflict);
+        }
+        let mut c = approval_db(self.pool.get().await)?;
+        let tx = approval_db(c.transaction().await)?;
+        let row=approval_db(tx.query_opt("SELECT id FROM codelocal_beta_tool_approvals WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND digest=$4 AND state='consumed' AND execution_intent AND result=$5 AND continuation_claimed_at IS NULL AND expires_at>$6 FOR UPDATE",&[&user,&t.session,&t.id,&t.digest,&result,&now_millis()]).await)?.ok_or(ApprovalFailure::Conflict)?;
+        let _: String = row.get(0);
+        let selection =
+            crate::model_router::Selection::parse(&t.model).ok_or(ApprovalFailure::Scope)?;
+        let provider=approval_db(tx.query_opt("SELECT settings::text,updated_at FROM codelocal_beta_ai_providers WHERE user_id=$1 AND id=$2 FOR SHARE",&[&user,&selection.provider_id]).await)?.ok_or(ApprovalFailure::Scope)?;
+        let settings: crate::ai_providers::Settings =
+            serde_json::from_str(&provider.get::<_, String>(0))
+                .map_err(|_| ApprovalFailure::Storage)?;
+        if provider.get::<_, i64>(1) != revision
+            || !settings.valid()
+            || !settings.enabled
+            || !settings.models.iter().any(|m| m == selection.model)
+            || crate::chat_threads::binding(&settings) != t.endpoint
+        {
+            return Err(ApprovalFailure::Scope);
+        }
+        let rows=approval_db(tx.query("SELECT d.credential_id,w.device_id,d.device_name,w.workspace_id,w.workspace_name,w.managed,w.system_app,w.last_seen_at FROM codelocal_workspaces w JOIN codelocal_devices d ON d.user_id=w.user_id AND d.device_id=w.device_id WHERE w.user_id=$1 AND d.revoked_at IS NULL AND NOT w.managed AND NOT w.system_app ORDER BY w.device_id,w.workspace_id,d.credential_id LIMIT 1000 FOR SHARE OF d,w",&[&user]).await)?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|r| WorkspaceRow {
+                credential_id: r.get(0),
+                device_id: r.get(1),
+                device_name: r.get(2),
+                workspace_id: r.get(3),
+                workspace_name: r.get(4),
+                managed: r.get(5),
+                system_app: r.get(6),
+                last_seen_at: r.get(7),
+            })
+            .collect();
+        if crate::chat_approvals::metadata_result(user, t, &rows)? != result {
+            return Err(ApprovalFailure::Scope);
+        }
+        let n=approval_db(tx.execute("UPDATE codelocal_beta_tool_approvals SET continuation_claimed_at=$4,continuation_digest=$5 WHERE user_id=$1 AND session_binding=$2 AND id=$3 AND continuation_claimed_at IS NULL AND expires_at>$4",&[&user,&t.session,&t.id,&now_millis(),&consent]).await)?;
+        if n != 1 {
+            return Err(ApprovalFailure::Conflict);
+        }
+        approval_db(tx.commit().await)?;
+        Ok(())
+    }
     /// No external I/O: the approved metadata read, consumption and result
     /// commit together. Locks serialize competing execution/revocation.
     pub(crate) async fn execute_metadata_ticket(

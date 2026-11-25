@@ -85,6 +85,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/migrations/011_beta_chat_attempt_scope.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/012_beta_tool_approvals.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/013_beta_tool_execution.sql
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/014_beta_tool_continuation.sql
       - name: Auth → pairing → workspace → nonce/revocation E2E
         run: |
           set -euo pipefail

@@ -28,7 +28,7 @@ pub(crate) enum Failure {
     Storage,
 }
 impl Failure {
-    fn response(self) -> Response {
+    pub(crate) fn response(self) -> Response {
         let (status, code) = match self {
             Self::Missing => (StatusCode::NOT_FOUND, "tool_approval_not_found"),
             Self::Conflict => (StatusCode::CONFLICT, "tool_approval_changed_or_expired"),
@@ -142,7 +142,7 @@ fn enabled() -> bool {
         && std::env::var("CODELOCAL_BETA_TOOL_PREVIEW").as_deref() == Ok("1")
         && std::env::var("CODELOCAL_BETA_TOOL_APPROVALS").as_deref() == Ok("1")
 }
-fn execution_enabled() -> bool {
+pub(crate) fn execution_enabled() -> bool {
     enabled() && std::env::var("CODELOCAL_BETA_TOOL_EXECUTION").as_deref() == Ok("1")
 }
 pub(crate) struct PreviewContext {
@@ -202,7 +202,7 @@ pub struct Decision {
     proposal_digest: String,
     decision: String,
 }
-fn digest_valid(s: &str) -> bool {
+pub(crate) fn digest_valid(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

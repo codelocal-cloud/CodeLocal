@@ -7,6 +7,7 @@ mod ai_providers;
 mod auth;
 mod auth_session;
 mod chat_approvals;
+mod chat_continuation;
 mod chat_stream;
 mod chat_threads;
 mod chat_tools;
@@ -178,6 +179,10 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
         .route(
             "/api/v1/dashboard/chat/approvals/{id}/execute",
             axum::routing::post(chat_approvals::execute),
+        )
+        .route(
+            "/api/v1/dashboard/chat/approvals/{id}/continuation",
+            get(chat_continuation::preview).post(chat_continuation::send),
         )
         .route("/api/v1/dashboard/models", get(model_router::models))
         .route(

@@ -28,7 +28,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INPUT: usize = 32 * 1024;
 const MAX_TOKENS: u32 = 2048;
-static ACTIVE: Semaphore = Semaphore::const_new(4);
+pub(crate) static ACTIVE: Semaphore = Semaphore::const_new(4);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -179,7 +179,7 @@ struct StreamState {
     approval_context: Option<crate::chat_approvals::PreviewContext>,
     _permit: SemaphorePermit<'static>,
 }
-async fn read_item(
+pub(crate) async fn read_item(
     response: &mut reqwest::Response,
     decoder: &mut Decoder,
     idle: Duration,
