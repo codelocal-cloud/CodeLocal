@@ -20,7 +20,7 @@ use std::{
 };
 
 mod agent;
-pub use agent::clear_agent_checkpoint;
+pub use agent::{clear_agent_checkpoint, clear_experiences};
 
 const FILE: &str = "verification-checkpoint-v1.json";
 const LOCK: &str = "verification-checkpoint-v1.lock";

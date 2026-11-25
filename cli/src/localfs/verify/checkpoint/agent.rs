@@ -4,11 +4,13 @@ use super::super::{CHECK_TIMEOUT, LocalReader, Profile, command_for, current_gra
 use super::{
     CAP, dir, existing_at, hex_id, lock, lock_with_retries, manifest, reader_dir, scope, write_at,
 };
+mod experience;
 mod recovery;
 use crate::{
     localfs::{bounded_bytes, validated_segments},
     workspace::Registry,
 };
+pub use experience::clear_experiences;
 use recovery::{ReadOutcome, cargo_failure, read_with_recovery, recommendation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

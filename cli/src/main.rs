@@ -57,6 +57,11 @@ Available in isolated Rust beta:
   codelocal brain-learn <id> <memory-id>   Save an explicitly verified replayable check
   codelocal brain-replay <id> <memory-id>  Re-run the learned declaration check
   codelocal brain-skills <id> [limit]     List live learned declaration checks
+  codelocal brain-import-experience <id> <plan-json>  Import conclusive local agent evidence
+  codelocal brain-experiences <id> [limit]  List revalidated historical evidence
+  codelocal brain-recheck-experience <id> <experience-id> --trusted-project --confirm-stopped  Recheck Cargo only
+  codelocal brain-forget-experience <id> <experience-id>  Forget one record
+  codelocal brain-experience-clear-all  Purge local experience history
   codelocal brain-forget <id> <memory-id>  Forget one observation in the granted workspace
   codelocal brain-memory-clear-all  Explicitly purge all beta source observations
   codelocal brain-clear             Delete the local manifest baseline
@@ -273,6 +278,62 @@ fn run(args: &[String]) -> Result<(), String> {
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
             );
             Ok(())
+        }
+        "brain-import-experience"
+        | "brain-experiences"
+        | "brain-recheck-experience"
+        | "brain-forget-experience" => {
+            #[cfg(unix)]
+            {
+                let valid = match command {
+                    "brain-import-experience" | "brain-forget-experience" => args.len() == 3,
+                    "brain-experiences" => args.len() == 2 || args.len() == 3,
+                    "brain-recheck-experience" => {
+                        args.len() == 5
+                            && args[3] == "--trusted-project"
+                            && args[4] == "--confirm-stopped"
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err("invalid experience arguments; see --help".into());
+                }
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                let reader =
+                    LocalReader::from_registry(&registry, &args[1]).map_err(|e| e.to_string())?;
+                let result = match command {
+                    "brain-import-experience" => reader.brain_import_experience(&args[2])?,
+                    "brain-experiences" => {
+                        reader.brain_experiences(args.get(2).map_or(Ok(8), |v| {
+                            v.parse::<usize>().map_err(|_| "invalid experience limit")
+                        })?)?
+                    }
+                    "brain-forget-experience" => {
+                        json!({"removed":reader.brain_forget_experience(&args[2])?})
+                    }
+                    _ => reader.brain_recheck_experience(&args[2], true, true)?,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("local agent experience currently requires Unix".into())
+        }
+        "brain-experience-clear-all" if args.len() == 1 => {
+            #[cfg(unix)]
+            {
+                let registry = Registry::beta_default().map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    json!({"removed":codelocal::localfs::clear_experiences(&registry)?})
+                );
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err("local agent experience currently requires Unix".into())
         }
         "brain-memories" | "brain-skills" if args.len() == 2 || args.len() == 3 => {
             let registry = Registry::beta_default().map_err(|e| e.to_string())?;

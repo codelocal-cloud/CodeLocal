@@ -121,6 +121,7 @@ fn semantic_tool(name: &str) -> bool {
             | "codelocal_rust_graph"
             | "codelocal_brain_context"
             | "codelocal_brain_memories"
+            | "codelocal_brain_experiences"
     )
 }
 
@@ -223,6 +224,10 @@ fn catalog(semantic: bool) -> Value {
     ]);
     if semantic {
         let extra = json!([
+            {"name":"codelocal_brain_experiences",
+             "description":"Read hash-revalidated historical local Agent outcomes with exact human approval. No execution or mutation replay.",
+             "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"},"maxResults":{"type":"integer","minimum":1,"maximum":32}},"required":["workspaceId"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true}},
             {"name":"codelocal_brain_memories",
              "description":"Read manually recorded source observations after fresh hash and lexical evidence validation. Exact human approval required; no memory writes.",
              "inputSchema":{"type":"object","properties":{
@@ -341,6 +346,18 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
                     .map_err(|err| err.to_string())?,
             )
             .map_err(|_| "could not serialize dependency candidates".into())
+        }
+        "codelocal_brain_experiences" => {
+            #[cfg(unix)]
+            {
+                let input: DependencyInput = serde_json::from_value(arguments)
+                    .map_err(|_| "invalid experience arguments")?;
+                let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                    .map_err(|e| e.to_string())?;
+                reader.brain_experiences(input.max_results.unwrap_or(8))
+            }
+            #[cfg(not(unix))]
+            Err("local agent experience currently requires Unix".into())
         }
         "codelocal_brain_memories" => {
             let input: DependencyInput =
@@ -523,7 +540,10 @@ fn gated_call(
     ) {
         let _: MapInput = serde_json::from_value(args.clone())
             .map_err(|_| "invalid metadata inspection arguments")?;
-    } else if name == "codelocal_brain_memories" {
+    } else if matches!(
+        name,
+        "codelocal_brain_memories" | "codelocal_brain_experiences"
+    ) {
         let input: DependencyInput =
             serde_json::from_value(args.clone()).map_err(|_| "invalid brain memory arguments")?;
         if !(1..=32).contains(&input.max_results.unwrap_or(8)) {
@@ -570,6 +590,7 @@ fn gated_call(
             | "codelocal_rust_graph"
             | "codelocal_brain_context"
             | "codelocal_brain_memories"
+            | "codelocal_brain_experiences"
     ) {
         return Err("unknown or disabled local MCP tool".into());
     }
@@ -720,7 +741,7 @@ mod tests {
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
         assert_eq!(catalog(false).as_array().unwrap().len(), 10);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 14);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 15);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -750,6 +771,39 @@ mod tests {
             dispatch_mode(&graph, &registry, &approvals, &session, true).unwrap()["result"]["isError"],
             true
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn brain_experiences_mcp_is_opt_in_read_only_and_single_use() {
+        let (_temp, registry, id) = setup();
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "e".repeat(32);
+        let mut req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"codelocal_brain_experiences","arguments":{"workspaceId":id,"maxResults":8}}});
+        let call = |req: &Value, enabled| {
+            dispatch_mode(req, &registry, &approvals, &session, enabled).unwrap()
+        };
+        assert_eq!(call(&req, false)["result"]["isError"], true);
+        assert!(approvals.list().unwrap().is_empty());
+        let pending = call(&req, true);
+        let details: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(details["executionStarted"], false);
+        let ticket = details["approvalId"].as_str().unwrap();
+        assert!(approvals.decide(ticket, true).unwrap());
+        req["params"]["approvalId"] = json!(ticket);
+        let mut changed = req.clone();
+        changed["params"]["arguments"]["action"] = json!("recheck");
+        assert_eq!(call(&changed, true)["result"]["isError"], true);
+        let res = call(&req, true);
+        assert_eq!(res["result"]["isError"], false);
+        let data: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["items"], json!([]));
+        assert_eq!(data["currentTreeVerified"], false);
+        assert_eq!(call(&req, true)["result"]["isError"], true);
     }
 
     #[cfg(unix)]

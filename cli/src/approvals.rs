@@ -294,6 +294,7 @@ impl ApprovalStore {
                 | "codelocal_rust_graph"
                 | "codelocal_brain_context"
                 | "codelocal_brain_memories"
+                | "codelocal_brain_experiences"
         ) {
             return Err("unknown or unapprovable MCP tool".into());
         }

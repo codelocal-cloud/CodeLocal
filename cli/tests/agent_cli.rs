@@ -77,7 +77,8 @@ fn real_cargo_agent_regression_baseline_cli() {
             .status
             .success()
     );
-    let baseline_failed = apply(plan(&bad, good, "{ 41 }", "{ 42 }"));
+    let baseline_plan = plan(&bad, good, "{ 41 }", "{ 42 }");
+    let baseline_failed = apply(baseline_plan.clone());
     assert_eq!(
         baseline_failed["regressionAssessment"]["outcome"],
         "baseline_check_failed"
@@ -85,9 +86,54 @@ fn real_cargo_agent_regression_baseline_cli() {
     assert_eq!(baseline_failed["editMayHaveRun"], false);
     assert_eq!(baseline_failed["receipts"].as_array().unwrap().len(), 1);
     assert_eq!(fs::read_to_string(&source).unwrap(), bad);
+    let import = |p: &Value| -> Value {
+        serde_json::from_str(&success(invoke(
+            &root,
+            &state,
+            &["brain-import-experience", id, &p.to_string()],
+        )))
+        .unwrap()
+    };
+    assert!(
+        !invoke(
+            &root,
+            &state,
+            &[
+                "brain-import-experience",
+                id,
+                &plan(good, &bad, "{ 42 }", "{ 41 }").to_string()
+            ]
+        )
+        .status
+        .success()
+    );
+    let first = import(&baseline_plan);
+    assert_eq!(first["imported"], true);
+    assert_eq!(first["experience"]["outcome"], "baseline_check_failed");
+    assert_eq!(import(&baseline_plan)["imported"], false);
+    let baseline_id = first["experience"]["experienceId"].as_str().unwrap();
+    let recheck = |eid: &str| -> Value {
+        serde_json::from_str(&success(invoke(
+            &root,
+            &state,
+            &[
+                "brain-recheck-experience",
+                id,
+                eid,
+                "--trusted-project",
+                "--confirm-stopped",
+            ],
+        )))
+        .unwrap()
+    };
+    let failure = recheck(baseline_id);
+    assert_eq!(failure["checkPassed"], false);
+    assert_eq!(failure["matchesHistoricalExitOutcome"], true);
+    assert_eq!(failure["mutationReplayed"], false);
     success(invoke(&root, &state, &["agent-clear-checkpoint"]));
     fs::write(&source, good).unwrap();
-    let regression = apply(plan(good, &bad, "{ 42 }", "{ 41 }"));
+    let regression_plan = plan(good, &bad, "{ 42 }", "{ 41 }");
+    let regression = apply(regression_plan.clone());
     assert_eq!(
         regression["regressionAssessment"]["outcome"],
         "post_check_failed_after_passing_baseline"
@@ -96,9 +142,15 @@ fn real_cargo_agent_regression_baseline_cli() {
     assert_eq!(regression["regressionAssessment"]["postCheckPassed"], false);
     assert_eq!(regression["editAndChecksPassed"], false);
     assert_eq!(fs::read_to_string(&source).unwrap(), bad);
+    let second = import(&regression_plan);
+    assert_eq!(
+        second["experience"]["outcome"],
+        "post_check_failed_after_passing_baseline"
+    );
     success(invoke(&root, &state, &["agent-clear-checkpoint"]));
     fs::write(&source, good).unwrap();
-    let passed = apply(plan(good, &improved, "{ 42 }", "{ 40 + 2 }"));
+    let good_plan = plan(good, &improved, "{ 42 }", "{ 40 + 2 }");
+    let passed = apply(good_plan.clone());
     assert_eq!(
         passed["regressionAssessment"]["outcome"],
         "selected_checks_passed_before_and_after"
@@ -113,6 +165,58 @@ fn real_cargo_agent_regression_baseline_cli() {
     let status: Value =
         serde_json::from_str(&success(invoke(&root, &state, &["agent-status", id]))).unwrap();
     assert_eq!(passed, status);
+    let third = import(&good_plan);
+    let eid = third["experience"]["experienceId"].as_str().unwrap();
+    let list = || -> Value {
+        serde_json::from_str(&success(invoke(&root, &state, &["brain-experiences", id]))).unwrap()
+    };
+    assert_eq!(list()["revalidatedCount"], 1);
+    assert_eq!(list()["staleCount"], 2);
+    assert_eq!(list()["items"][0]["experienceId"], eid);
+    assert!(
+        !invoke(
+            &root,
+            &state,
+            &["brain-recheck-experience", id, eid, "--trusted-project"]
+        )
+        .status
+        .success()
+    );
+    let matched = recheck(eid);
+    assert_eq!(matched["checkPassed"], true);
+    assert_eq!(matched["matchesHistoricalExitOutcome"], true);
+    assert_eq!(matched["taskVerified"], false);
+    assert_eq!(fs::read_to_string(&source).unwrap(), improved);
+    fs::write(&source, good).unwrap();
+    assert_eq!(list()["revalidatedCount"], 0);
+    assert!(
+        !invoke(
+            &root,
+            &state,
+            &[
+                "brain-recheck-experience",
+                id,
+                eid,
+                "--trusted-project",
+                "--confirm-stopped"
+            ]
+        )
+        .status
+        .success()
+    );
+    let history = fs::read_to_string(state.join("brain-agent-experience-v1.json")).unwrap();
+    assert!(!history.contains("assert_eq!"));
+    assert!(!history.contains("oldText"));
+    assert!(!history.contains("stdout"));
+    success(invoke(&root, &state, &["brain-forget-experience", id, eid]));
+    assert_eq!(list()["staleCount"], 2);
+    success(invoke(&root, &state, &["ungrant", id]));
+    assert!(
+        !invoke(&root, &state, &["brain-experiences", id])
+            .status
+            .success()
+    );
+    success(invoke(&root, &state, &["brain-experience-clear-all"]));
 }
 
 #[test]
