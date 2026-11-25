@@ -45,7 +45,7 @@ fn real_cargo_agent_plan_cli() {
     success(invoke(&root, &state, &["grant", "."]));
     let ws = success(invoke(&root, &state, &["workspaces"]));
     let id = ws.split('\t').next().unwrap();
-    let plan = json!({"version":1,"steps":[
+    let plan = json!({"version":1,"recoveryRetries":2,"steps":[
         {"id":"marker","dependsOn":[],"operation":{"kind":"file_hash","path":"marker.txt","sha256":hex::encode(Sha256::digest(b"fixture"))}},
         {"id":"revision","dependsOn":["marker"],"operation":{"kind":"git_revision","commit":oid}},
         {"id":"tests","dependsOn":["revision"],"operation":{"kind":"cargo","profile":"cargo-test"}},
@@ -56,6 +56,8 @@ fn real_cargo_agent_plan_cli() {
         serde_json::from_str(&success(invoke(&root, &state, &["agent-plan", id, &raw]))).unwrap();
     assert_eq!(preview["executionStarted"], false);
     assert_eq!(preview["requiresTrustedProject"], true);
+    assert_eq!(preview["recoveryRetries"], 2);
+    assert_eq!(preview["automaticProcessRetry"], false);
     assert!(
         !invoke(&root, &state, &["agent-run", id, &raw])
             .status
@@ -70,6 +72,11 @@ fn real_cargo_agent_plan_cli() {
     assert_eq!(first["passedSteps"], 2);
     assert_eq!(first["receipts"].as_array().unwrap().len(), 3);
     assert_eq!(first["receipts"][2]["code"], "check_failed");
+    assert_eq!(first["receipts"][2]["readRetries"], 0);
+    assert_eq!(
+        first["recoveryAction"],
+        "inspect_and_fix_failed_check_before_manual_retry"
+    );
     let status: Value =
         serde_json::from_str(&success(invoke(&root, &state, &["agent-status", id]))).unwrap();
     assert_eq!(first, status);
@@ -102,6 +109,7 @@ fn real_cargo_agent_plan_cli() {
     assert_eq!(second["agentRunId"], first["agentRunId"]);
     assert_eq!(second["attempt"], 2);
     assert_eq!(second["passedSteps"], 4);
+    assert!(second["recoveryAction"].is_null());
     assert_eq!(second["currentTreeVerified"], false);
     assert_eq!(second["taskVerified"], false);
     let receipt = fs::read_to_string(state.join("agent-checkpoint-v1.json")).unwrap();

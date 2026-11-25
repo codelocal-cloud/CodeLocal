@@ -1,18 +1,21 @@
 //! Bounded explicit local verification plans. No model-generated shell,
-//! arbitrary edits, remote execution, or automatic restart.
+//! arbitrary edits, remote execution, or automatic process restart.
 use super::super::{CHECK_TIMEOUT, LocalReader, Profile, command_for, current_grant, run_process};
-use super::{CAP, dir, existing_at, hex_id, lock, manifest, reader_dir, scope, write_at};
+use super::{
+    CAP, dir, existing_at, hex_id, lock, lock_with_retries, manifest, reader_dir, scope, write_at,
+};
+mod recovery;
 use crate::{
-    localfs::{bounded_bytes, open_beneath, validated_segments},
+    localfs::{bounded_bytes, validated_segments},
     workspace::Registry,
 };
+use recovery::{ReadOutcome, cargo_failure, read_with_recovery, recommendation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    os::unix::fs::MetadataExt,
     path::Path,
     time::Instant,
 };
@@ -26,6 +29,8 @@ const MAX_ATTEMPTS: u32 = 10;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Plan {
     version: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    recovery_retries: u8,
     steps: Vec<Step>,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,6 +56,9 @@ impl Operation {
         }
     }
 }
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
 fn valid_id(id: &str) -> bool {
     (1..=32).contains(&id.len())
         && id
@@ -65,6 +73,9 @@ impl Plan {
         let p: Self = serde_json::from_str(raw).map_err(|_| "invalid agent plan schema")?;
         if p.version != 1 || p.steps.is_empty() || p.steps.len() > MAX_STEPS {
             return Err("agent requires 1-8 steps in a version 1 plan".into());
+        }
+        if p.recovery_retries > 2 {
+            return Err("recoveryRetries must be 0-2".into());
         }
         let mut ids = HashSet::new();
         let mut profiles = HashSet::new();
@@ -140,6 +151,8 @@ struct Receipt {
     code: String,
     duration_ms: u64,
     exit_code: Option<i32>,
+    #[serde(default)]
+    read_retries: u8,
 }
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +169,8 @@ struct State {
     scope: String,
     plan_hash: String,
     attempt: u32,
+    #[serde(default)]
+    recovery_retries: u8,
     steps: Vec<Label>,
     phase: Phase,
     active: Option<usize>,
@@ -169,6 +184,7 @@ impl State {
             || !hex_id(&self.scope, 64)
             || !hex_id(&self.plan_hash, 64)
             || !(1..=MAX_ATTEMPTS).contains(&self.attempt)
+            || self.recovery_retries > 2
             || self.steps.is_empty()
             || self.steps.len() > MAX_STEPS
             || self.receipts.len() > self.steps.len()
@@ -184,6 +200,8 @@ impl State {
             let label = &self.steps[i];
             r.step_id == label.id
                 && r.kind == label.kind
+                && r.read_retries <= self.recovery_retries
+                && (r.kind == "file_hash" || r.read_retries == 0)
                 && (r.passed || i + 1 == self.receipts.len())
                 && if r.passed {
                     r.code == "passed"
@@ -200,6 +218,11 @@ impl State {
                             | "check_failed"
                             | "grant_changed"
                             | "manifest_changed"
+                            | "transient_read_exhausted"
+                            | "check_timeout"
+                            | "check_interrupted"
+                            | "check_wait_error"
+                            | "check_capture_incomplete"
                     )
                 }
         }) {
@@ -222,7 +245,9 @@ impl State {
             "state":match self.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed"},
             "steps":self.steps,"activeStep":self.active,"receipts":self.receipts,
             "requiredSteps":self.steps.len(),"passedSteps":self.receipts.iter().filter(|r|r.passed).count(),
-            "allStepsPassed":self.phase==Phase::Passed,"historical":true,"taskVerified":false,"currentTreeVerified":false,
+            "allStepsPassed":self.phase==Phase::Passed,"recoveryRetries":self.recovery_retries,
+            "recoveryAction":match self.phase {Phase::Running=>Some("confirm_previous_processes_stopped_before_manual_retry"),Phase::Failed=>self.receipts.last().map(|r|recommendation(&r.code)),Phase::Passed=>None},
+            "historical":true,"taskVerified":false,"currentTreeVerified":false,
             "securityVerified":false,"sandboxed":false,"persistent":true,"scope":"bounded_local_verification_plan"})
     }
 }
@@ -251,32 +276,30 @@ fn write(d: &Path, s: &State) -> Result<(), String> {
         &serde_json::to_vec(s).map_err(|_| "agent checkpoint encoding failed")?,
     )
 }
-fn file_hash(r: &LocalReader, path: &str) -> Option<String> {
-    let parts = validated_segments(path).ok()?;
-    let f = open_beneath(&r.root, &parts).ok()?;
-    let m = f.metadata().ok()?;
-    if !m.is_file() || m.nlink() != 1 {
-        return None;
-    }
-    let bytes = bounded_bytes(f, m.len(), super::super::super::MAX_HASH_BYTES).ok()?;
-    Some(hex::encode(Sha256::digest(bytes)))
-}
-fn execute(r: &LocalReader, step: &Step, runtime: &tokio::runtime::Runtime) -> Receipt {
+fn execute(
+    r: &LocalReader,
+    step: &Step,
+    runtime: &tokio::runtime::Runtime,
+    retries: u8,
+) -> Receipt {
     let start = Instant::now();
     let mut code = "unavailable";
     let mut exit_code = None;
+    let mut read_retries = 0;
     if !current_grant(r) {
         code = "grant_changed";
     } else {
         match &step.operation {
             Operation::FileHash { path, sha256 } => {
-                if let Some(actual) = file_hash(r, path) {
-                    code = if actual == *sha256 {
-                        "passed"
-                    } else {
-                        "mismatch"
-                    };
-                }
+                let (outcome, used) = read_with_recovery(r, path, retries);
+                read_retries = used;
+                code = match outcome {
+                    ReadOutcome::Hash(actual) if actual == *sha256 => "passed",
+                    ReadOutcome::Hash(_) => "mismatch",
+                    ReadOutcome::Transient => "transient_read_exhausted",
+                    ReadOutcome::Unavailable => "unavailable",
+                    ReadOutcome::GrantChanged => "grant_changed",
+                };
             }
             Operation::GitRevision { commit } => {
                 if let Ok(revision) = r.git_revision().and_then(|v| {
@@ -300,7 +323,7 @@ fn execute(r: &LocalReader, step: &Step, runtime: &tokio::runtime::Runtime) -> R
                 {
                     exit_code = result.exit_code;
                     code = if !result.success {
-                        "check_failed"
+                        cargo_failure(result.termination)
                     } else if manifest(r).is_ok_and(|after| after == before) {
                         "passed"
                     } else {
@@ -320,16 +343,20 @@ fn execute(r: &LocalReader, step: &Step, runtime: &tokio::runtime::Runtime) -> R
         code: code.into(),
         duration_ms: start.elapsed().as_millis() as u64,
         exit_code,
+        read_retries,
     }
 }
 fn run(r: &LocalReader, d: &Path, mut state: State, plan: &Plan) -> Result<Value, String> {
+    if !current_grant(r) {
+        return Err("workspace grant changed before execution".into());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "agent runtime unavailable")?;
     write(d, &state)?;
     for (i, step) in plan.steps.iter().enumerate() {
-        let receipt = execute(r, step, &runtime);
+        let receipt = execute(r, step, &runtime, plan.recovery_retries);
         let passed = receipt.passed;
         state.receipts.push(receipt);
         if !passed || i + 1 == plan.steps.len() {
@@ -355,7 +382,7 @@ impl LocalReader {
         }
         Ok(
             json!({"workspaceId":self.workspace_id,"planHash":p.digest()?,"plan":p,"requiresTrustedProject":p.has_cargo(),
-            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS}),
+            "executionStarted":false,"sandboxed":false,"maxSteps":MAX_STEPS,"recoveryRetries":p.recovery_retries,"automaticProcessRetry":false}),
         )
     }
     pub fn agent_run(&self, raw: &str, trusted: bool) -> Result<Value, String> {
@@ -364,7 +391,7 @@ impl LocalReader {
             return Err("Cargo steps require explicit trusted-project consent".into());
         }
         let d = reader_dir(self)?;
-        let _guard = lock(&d)?;
+        let _guard = lock_with_retries(&d, plan.recovery_retries)?;
         if read(&d)?.is_some() {
             return Err("agent checkpoint exists; inspect, retry or clear explicitly".into());
         }
@@ -379,6 +406,7 @@ impl LocalReader {
             scope: scope(self),
             plan_hash: plan.digest()?,
             attempt: 1,
+            recovery_retries: plan.recovery_retries,
             steps: plan.labels(),
             phase: Phase::Running,
             active: Some(0),
@@ -406,12 +434,13 @@ impl LocalReader {
             return Err("explicit retry confirmation and trusted-project consent required".into());
         }
         let d = reader_dir(self)?;
-        let _guard = lock(&d)?;
+        let _guard = lock_with_retries(&d, plan.recovery_retries)?;
         let mut s = read(&d)?.ok_or("no agent checkpoint")?;
         if s.scope != scope(self)
             || !current_grant(self)
             || s.plan_hash != plan.digest()?
             || s.steps != plan.labels()
+            || s.recovery_retries != plan.recovery_retries
         {
             return Err("exact original plan and current workspace grant required".into());
         }
@@ -458,6 +487,45 @@ mod tests {
         json!({"version":1,"steps":[{"id":"first","dependsOn":[],"operation":{"kind":"file_hash","path":"sample.txt","sha256":hex::encode(Sha256::digest(b"expected"))}},
             {"id":"second","dependsOn":["first"],"operation":{"kind":"file_hash","path":"sample.txt","sha256":hex::encode(Sha256::digest(b"expected"))}}]})
     }
+    #[test]
+    fn recovery_policy_is_opt_in_and_bound_to_original_plan() {
+        let (_t, reg, r) = fixture();
+        let base = plan();
+        let p = Plan::parse(&base.to_string()).unwrap();
+        let mut explicit = base.clone();
+        explicit["recoveryRetries"] = json!(0);
+        assert_eq!(
+            p.digest().unwrap(),
+            Plan::parse(&explicit.to_string())
+                .unwrap()
+                .digest()
+                .unwrap()
+        );
+        explicit["recoveryRetries"] = json!(3);
+        assert!(r.agent_plan(&explicit.to_string()).is_err());
+        explicit["recoveryRetries"] = json!(2);
+        let raw = explicit.to_string();
+        assert_ne!(
+            p.digest().unwrap(),
+            Plan::parse(&raw).unwrap().digest().unwrap()
+        );
+        let d = reader_dir(&r).unwrap();
+        let guard = lock(&d).unwrap();
+        assert!(r.agent_run(&raw, false).is_err());
+        assert!(!d.join(FILE).exists());
+        drop(guard);
+        fs::write(r.root.join("sample.txt"), "wrong").unwrap();
+        let report = r.agent_run(&raw, false).unwrap();
+        assert_eq!(report["recoveryRetries"], 2);
+        assert_eq!(report["receipts"][0]["readRetries"], 0);
+        assert_eq!(
+            report["recoveryAction"],
+            "inspect_source_or_revision_before_retry"
+        );
+        assert!(r.agent_retry(&base.to_string(), false, true).is_err());
+        assert!(clear_agent_checkpoint(&reg).unwrap());
+    }
+
     #[test]
     fn invalid_plan_is_rejected_before_any_checkpoint() {
         let (_t, reg, r) = fixture();

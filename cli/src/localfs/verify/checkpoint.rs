@@ -176,6 +176,9 @@ fn checked(file: &File) -> Result<(), String> {
     Ok(())
 }
 fn lock(dir: &Path) -> Result<File, String> {
+    lock_with_retries(dir, 0)
+}
+fn lock_with_retries(dir: &Path, retries: u8) -> Result<File, String> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     let d = openat(
         CWD,
@@ -193,9 +196,18 @@ fn lock(dir: &Path) -> Result<File, String> {
     .map_err(|_| "checkpoint lock unavailable")?;
     let file = File::from(fd);
     checked(&file)?;
-    FileExt::try_lock_exclusive(&file)
-        .map_err(|_| "verification checkpoint busy or lock unavailable")?;
-    Ok(file)
+    for attempt in 0..=retries.min(2) {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == ErrorKind::WouldBlock && attempt < retries.min(2) => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    50 * (u64::from(attempt) + 1),
+                ));
+            }
+            Err(_) => return Err("verification checkpoint busy or lock unavailable".into()),
+        }
+    }
+    Err("verification checkpoint busy".into())
 }
 fn existing(dir: &Path) -> Result<Option<File>, String> {
     existing_at(dir, FILE)
