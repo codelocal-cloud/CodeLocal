@@ -288,11 +288,19 @@ pub(crate) async fn account(
     headers: &HeaderMap,
     mutation: bool,
 ) -> Result<(Arc<AuthStore>, String), Box<Response>> {
+    let (store, user, _) = account_session(config, headers, mutation).await?;
+    Ok((store, user))
+}
+pub(crate) async fn account_session(
+    config: &AuthConfig,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<(Arc<AuthStore>, String, String), Box<Response>> {
     let store = config
         .store
         .as_ref()
         .ok_or_else(|| Box::new(error(StatusCode::UNAUTHORIZED, "unauthorized")))?;
-    let (_, session, user) = identify(store, config, headers)
+    let (session_id, session, user) = identify(store, config, headers)
         .await
         .map_err(|s| Box::new(error(s, "identity_unavailable")))?
         .ok_or_else(|| Box::new(error(StatusCode::UNAUTHORIZED, "unauthorized")))?;
@@ -310,7 +318,11 @@ pub(crate) async fn account(
             )));
         }
     }
-    Ok((store.clone(), user.id))
+    let binding = hex::encode(Sha256::digest(
+        serde_json::to_vec(&["beta-chat-session-v1", &user.id, &session_id, &session.csrf])
+            .expect("strings"),
+    ));
+    Ok((store.clone(), user.id, binding))
 }
 pub(crate) fn response(status: StatusCode, value: Value) -> Response {
     let mut r = (status, Json(value)).into_response();

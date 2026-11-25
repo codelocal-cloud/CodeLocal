@@ -466,6 +466,7 @@ include!("store_oauth.rs");
 include!("store_knowledge.rs");
 include!("store_ai_providers.rs");
 include!("store_chat_threads.rs");
+include!("store_tool_approvals.rs");
 
 #[cfg(test)]
 mod tests {
@@ -1168,6 +1169,148 @@ mod tests {
             .unwrap();
         assert_eq!(route.model, "vendor/second:free");
         assert_eq!(route.snapshot.provider.id, pid);
+        // Real-store approval lifecycle. Synthetic fixture tickets only; no outbound model calls.
+        let mut approval_config = AuthConfig::from_env();
+        approval_config.store = Some(store.clone());
+        let auth_request = provider_request("GET", provider_path, &origin, serde_json::Value::Null);
+        let (_, approval_user, approval_session) =
+            crate::ai_providers::account_session(&approval_config, auth_request.headers(), true)
+                .await
+                .ok()
+                .unwrap();
+        assert_eq!(approval_user, user_id);
+        let fixture_ticket = |request: &str, expires: i64| {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).unwrap();
+            let mut t = crate::chat_approvals::Ticket {
+                id: hex::encode(bytes),
+                session: approval_session.clone(),
+                request: request.into(),
+                proposal: r#"{"callId":"fixture_call","name":"workspace_list","arguments":{}}"#
+                    .into(),
+                digest: String::new(),
+                model: selection.clone(),
+                endpoint: crate::chat_threads::binding(&route.snapshot.provider.settings),
+                target: "a".repeat(64),
+                state: "pending".into(),
+                created: expires - 120_000,
+                expires,
+            };
+            t.digest = t.digest_for(&user_id);
+            t
+        };
+        let ticket = fixture_ticket(&"e".repeat(64), now_millis() + 120_000);
+        store.insert_tool_ticket(&user_id, &ticket).await.unwrap();
+        assert!(matches!(
+            store.insert_tool_ticket(&user_id, &ticket).await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
+        assert!(matches!(
+            store
+                .tool_ticket(&guest_id, &approval_session, &ticket.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        assert!(matches!(
+            store
+                .tool_ticket(&user_id, &"0".repeat(64), &ticket.id)
+                .await,
+            Err(crate::chat_approvals::Failure::Missing)
+        ));
+        let approval_path = format!("/api/v1/dashboard/chat/approvals/{}", ticket.id);
+        let res = app
+            .clone()
+            .oneshot(provider_request(
+                "GET",
+                &approval_path,
+                &origin,
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let report: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(report["state"], "pending");
+        assert_eq!(report["executionAvailable"], false);
+        assert!(!report.to_string().contains(&approval_session));
+        let body = serde_json::json!({"decision":"deny","proposalDigest":ticket.digest});
+        let res = app
+            .clone()
+            .oneshot(provider_request(
+                "POST",
+                &approval_path,
+                "https://foreign.example.com",
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = app
+            .clone()
+            .oneshot(provider_request(
+                "POST",
+                &approval_path,
+                &origin,
+                serde_json::json!({"decision":"deny","proposalDigest":"b".repeat(64)}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let res = app
+            .clone()
+            .oneshot(provider_request(
+                "POST",
+                &approval_path,
+                &origin,
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .tool_ticket(&user_id, &approval_session, &ticket.id)
+                .await
+                .unwrap()
+                .state,
+            "denied"
+        );
+        let res = app
+            .clone()
+            .oneshot(provider_request("POST", &approval_path, &origin, body))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let t2 = fixture_ticket(&"f".repeat(64), now_millis() + 120_000);
+        store.insert_tool_ticket(&user_id, &t2).await.unwrap();
+        // Test CAS independently of the opt-in approval handler and scope recheck.
+        let (a, b) = tokio::join!(
+            store.decide_tool_ticket(&user_id, &approval_session, &t2, "approved"),
+            store.decide_tool_ticket(&user_id, &approval_session, &t2, "approved")
+        );
+        let approved = match (a, b) {
+            (Ok(t), Err(crate::chat_approvals::Failure::Conflict))
+            | (Err(crate::chat_approvals::Failure::Conflict), Ok(t)) => t,
+            _ => panic!("expected exactly one decision"),
+        };
+        assert_eq!(approved.state, "approved");
+        let revoked = store
+            .decide_tool_ticket(&user_id, &approval_session, &approved, "revoked")
+            .await
+            .unwrap();
+        assert_eq!(revoked.state, "revoked");
+        assert!(matches!(
+            store
+                .decide_tool_ticket(&user_id, &approval_session, &approved, "revoked")
+                .await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
+        let expired = fixture_ticket(&"0".repeat(64), now_millis() - 1);
+        assert!(matches!(
+            store.insert_tool_ticket(&user_id, &expired).await,
+            Err(crate::chat_approvals::Failure::Conflict)
+        ));
         // Real-store thread lifecycle and atomic completed-turn persistence.
         let thread_path = "/api/v1/dashboard/chat/threads";
         let created = app

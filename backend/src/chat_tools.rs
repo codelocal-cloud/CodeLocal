@@ -19,10 +19,10 @@ pub(crate) struct Empty {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Info {
-    workspace_key: String,
+    pub(crate) workspace_key: String,
 }
 impl Action {
-    fn parse(name: &str, args: &str) -> Result<Self, ProbeError> {
+    pub(crate) fn parse(name: &str, args: &str) -> Result<Self, ProbeError> {
         if args.len() > MAX_ARGS || !args.trim_start().starts_with('{') {
             return Err(ProbeError::Response);
         }
@@ -93,7 +93,7 @@ struct Pending {
     closed: bool,
     args_done: bool,
 }
-fn safe_id(s: &str) -> bool {
+pub(crate) fn safe_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()

@@ -176,6 +176,7 @@ struct StreamState {
     user_text: String,
     assistant_text: String,
     tool_preview: bool,
+    approval_context: Option<crate::chat_approvals::PreviewContext>,
     _permit: SemaphorePermit<'static>,
 }
 async fn read_item(
@@ -257,10 +258,22 @@ async fn next_event(mut state: StreamState) -> (Event, Option<StreamState>) {
             } else {
                 false
             };
+            let approval = match (&state.approval_context, &proposal) {
+                (Some(ctx), Some(p)) => match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::chat_approvals::issue(ctx, &state.user, &state.event_id, p),
+                )
+                .await
+                {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(_)) | Err(_) => return (sse_error("tool_approval_unavailable"), None),
+                },
+                _ => None,
+            };
             (
                 event(
                     "done",
-                    json!({"usageRecorded":recorded,"persistent":state.thread_id.is_some(),"threadId":state.thread_id,"tool_calls":[],"truncated":state.decoder.truncated(),"toolPreview":state.tool_preview,"toolProposal":proposal,"executionStarted":false,"approvalGranted":false}),
+                    json!({"usageRecorded":recorded,"persistent":state.thread_id.is_some(),"threadId":state.thread_id,"tool_calls":[],"truncated":state.decoder.truncated(),"toolPreview":state.tool_preview,"toolProposal":proposal,"approval":approval,"executionStarted":false,"approvalGranted":false}),
                 ),
                 None,
             )
@@ -282,7 +295,8 @@ pub async fn chat(
     query: Result<Query<ChatQuery>, axum::extract::rejection::QueryRejection>,
     body: Result<Json<ChatInput>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let (store, user) = match ai_providers::account(&config, &headers, true).await {
+    let (store, user, session) = match ai_providers::account_session(&config, &headers, true).await
+    {
         Ok(a) => a,
         Err(r) => return *r,
     };
@@ -452,6 +466,13 @@ pub async fn chat(
         }
         return error(StatusCode::BAD_GATEWAY, "provider_invalid_stream");
     }
+    let approval_context = tool_preview.then(|| crate::chat_approvals::PreviewContext {
+        config,
+        headers,
+        session,
+        selection: input.model.clone(),
+        endpoint: chat_threads::binding(s),
+    });
     let state = StreamState {
         response,
         decoder: if tool_preview {
@@ -468,6 +489,7 @@ pub async fn chat(
         user_text: input.message,
         assistant_text: String::new(),
         tool_preview,
+        approval_context,
         _permit: permit,
     };
     // Pull-based stream owns response and permit: dropping downstream drops

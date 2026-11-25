@@ -6,6 +6,7 @@ mod admin;
 mod ai_providers;
 mod auth;
 mod auth_session;
+mod chat_approvals;
 mod chat_stream;
 mod chat_threads;
 mod chat_tools;
@@ -169,6 +170,10 @@ pub(crate) fn router_with_auth(config: auth::AuthConfig) -> Router {
         .route(
             "/api/v1/dashboard/chat/request",
             get(chat_threads::request_status),
+        )
+        .route(
+            "/api/v1/dashboard/chat/approvals/{id}",
+            get(chat_approvals::status).post(chat_approvals::decide),
         )
         .route("/api/v1/dashboard/models", get(model_router::models))
         .route(
