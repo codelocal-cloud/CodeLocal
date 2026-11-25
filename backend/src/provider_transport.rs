@@ -77,7 +77,7 @@ fn validate_addresses(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, ProbeEr
     }
     Ok(addrs)
 }
-fn endpoint(s: &Settings) -> Result<url::Url, ProbeError> {
+pub(crate) fn endpoint(s: &Settings) -> Result<url::Url, ProbeError> {
     if !s.valid() {
         return Err(ProbeError::NetworkPolicy);
     }
@@ -89,7 +89,11 @@ fn endpoint(s: &Settings) -> Result<url::Url, ProbeError> {
     };
     url::Url::parse(&format!("{}{suffix}", s.base_url)).map_err(|_| ProbeError::NetworkPolicy)
 }
-fn request_parts(s: &Settings, model: &str, key: &str) -> Result<(HeaderMap, Value), ProbeError> {
+pub(crate) fn request_parts(
+    s: &Settings,
+    model: &str,
+    key: &str,
+) -> Result<(HeaderMap, Value), ProbeError> {
     if !s.enabled || !s.models.iter().any(|m| m == model) {
         return Err(ProbeError::NetworkPolicy);
     }
@@ -158,7 +162,7 @@ fn valid_response(protocol: &str, v: &Value) -> bool {
         _ => false,
     }
 }
-fn transport_error(e: reqwest::Error) -> ProbeError {
+pub(crate) fn transport_error(e: reqwest::Error) -> ProbeError {
     if e.is_timeout() {
         ProbeError::Timeout
     } else {
@@ -191,27 +195,7 @@ async fn read_response(mut response: reqwest::Response, protocol: &str) -> Resul
 pub(crate) async fn probe(s: &Settings, model: &str, key: &str) -> Result<(), ProbeError> {
     let url = endpoint(s)?;
     let (headers, body) = request_parts(s, model, key)?;
-    let host = url.host_str().ok_or(ProbeError::NetworkPolicy)?.to_owned();
-    // Absolute DNS name avoids resolver search suffixes. Override the exact
-    // hostname in reqwest so a second lookup cannot change the destination.
-    let fqdn = format!("{host}.");
-    let addresses =
-        tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((fqdn.as_str(), 443)))
-            .await
-            .map_err(|_| ProbeError::Timeout)?
-            .map_err(|_| ProbeError::Dns)?;
-    let addresses = validate_addresses(addresses.take(MAX_ADDRESSES + 1).collect())?;
-    let client = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .resolve_to_addrs(&host, &addresses)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(REQUEST_TIMEOUT)
-        .pool_max_idle_per_host(0)
-        .build()
-        .map_err(transport_error)?;
+    let client = pinned_client(&url, REQUEST_TIMEOUT).await?;
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let response = client
             .post(url)
@@ -224,6 +208,32 @@ pub(crate) async fn probe(s: &Settings, model: &str, key: &str) -> Result<(), Pr
     })
     .await
     .map_err(|_| ProbeError::Timeout)?
+}
+pub(crate) async fn pinned_client(url: &url::Url, timeout: Duration) -> Result<Client, ProbeError> {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return Err(ProbeError::NetworkPolicy);
+    }
+    let host = url.host_str().ok_or(ProbeError::NetworkPolicy)?.to_owned();
+    // Absolute DNS name avoids resolver search suffixes. Override the exact
+    // hostname in reqwest so a second lookup cannot change the destination.
+    let fqdn = format!("{host}.");
+    let addresses =
+        tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((fqdn.as_str(), 443)))
+            .await
+            .map_err(|_| ProbeError::Timeout)?
+            .map_err(|_| ProbeError::Dns)?;
+    let addresses = validate_addresses(addresses.take(MAX_ADDRESSES + 1).collect())?;
+    Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .resolve_to_addrs(&host, &addresses)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(transport_error)
 }
 #[cfg(test)]
 mod tests {

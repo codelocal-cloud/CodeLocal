@@ -165,7 +165,7 @@ impl AuthStore {
         if !valid_label(event.event_id,128)
             || !valid_label(event.user_id,128)
             || !valid_optional_label(event.thread_id,128)
-            || !valid_label(event.model,128)
+            || !valid_label(event.model,180)
             || !valid_label(event.protocol,64)
             || event.created_at <= 0
             || event.input_tokens < 0 || event.output_tokens < 0

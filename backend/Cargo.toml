@@ -26,9 +26,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ed25519-dalek = "2.2"
 ring = "0.17"
 zeroize = "1"
+futures-util = "0.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-futures-util = "0.3"
 tokio-tungstenite = "0.29"
