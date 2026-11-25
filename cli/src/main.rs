@@ -33,6 +33,7 @@ Available in isolated Rust beta:
   codelocal agent-run <id> <plan-json> [--trusted-project]  Execute non-edit plan
   codelocal agent-apply <id> <plan-json> <plan-hash> --trusted-project  Apply explicit one-file edit and checks
   codelocal agent-status <id>        Inspect historical plan receipts
+  codelocal agent-overview <id>      Read aggregate historical checkpoint counts
   codelocal agent-retry <id> <plan-json> --confirm-stopped [--trusted-project]  Restart exact plan
   codelocal agent-clear-checkpoint   Forget local agent checkpoint (does not stop processes)
   codelocal project-map <id>         Inspect bounded project structure locally
@@ -442,7 +443,8 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "agent-plan" | "agent-run" | "agent-apply" | "agent-status" | "agent-retry" => {
+        "agent-plan" | "agent-run" | "agent-apply" | "agent-status" | "agent-overview"
+        | "agent-retry" => {
             #[cfg(unix)]
             {
                 let valid = match command {
@@ -451,7 +453,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         args.len() == 3 || (args.len() == 4 && args[3] == "--trusted-project")
                     }
                     "agent-apply" => args.len() == 5 && args[4] == "--trusted-project",
-                    "agent-status" => args.len() == 2,
+                    "agent-status" | "agent-overview" => args.len() == 2,
                     "agent-retry" => {
                         (args.len() == 4 || args.len() == 5)
                             && args[3] == "--confirm-stopped"
@@ -470,6 +472,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "agent-run" => reader.agent_run(&args[2], args.len() == 4)?,
                     "agent-apply" => reader.agent_apply(&args[2], &args[3], true)?,
                     "agent-status" => reader.agent_status()?,
+                    "agent-overview" => reader.agent_overview()?,
                     _ => reader.agent_retry(&args[2], args.len() == 5, true)?,
                 };
                 println!(

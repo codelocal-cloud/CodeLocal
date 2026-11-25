@@ -365,6 +365,30 @@ impl LocalReader {
         };
         run(self, &dir, state, &profiles)
     }
+    /// Read both historical slots under the same existing lock. This is
+    /// neither a running-process probe nor a verification of the current tree.
+    pub fn agent_overview(&self) -> Result<Value, String> {
+        let d = reader_dir(self)?;
+        let _guard = lock(&d)?;
+        let verification = match read(&d)? {
+            Some(s) if s.scope == scope(self) => json!({
+                "state":match s.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed",Phase::RunnerError=>"runner_error"},
+                "requiredChecks":s.profiles.len(),"completedChecks":s.completed.len(),
+                "passedChecks":s.completed.iter().filter(|c|c.success).count(),
+                "attempt":s.attempt,"activeStep":s.active,"allChecksPassed":s.phase==Phase::Passed
+            }),
+            _ => json!({"state":"no_current_checkpoint"}),
+        };
+        let agent = agent::aggregate(&d, self)?;
+        if !current_grant(self) {
+            return Err("workspace grant changed".into());
+        }
+        Ok(
+            json!({"version":1,"agent":agent,"verification":verification,"historical":true,
+            "executionStarted":false,"automaticRetryAllowed":false,"taskVerified":false,
+            "currentTreeVerified":false,"securityVerified":false,"remoteExecutionAvailable":false}),
+        )
+    }
     pub fn verification_status(&self) -> Result<Value, String> {
         let dir = reader_dir(self)?;
         let _lock = lock(&dir)?;
@@ -464,6 +488,13 @@ mod tests {
         assert_eq!(report["state"], "interrupted_or_unknown");
         assert_eq!(report["allChecksPassed"], false);
         assert_eq!(report["passedChecks"], 1);
+        let summary = r.agent_overview().unwrap();
+        assert_eq!(summary["verification"]["state"], "interrupted_or_unknown");
+        assert_eq!(summary["verification"]["passedChecks"], 1);
+        assert_eq!(summary["agent"]["state"], "no_current_checkpoint");
+        assert_eq!(summary["taskVerified"], false);
+        assert!(!summary.to_string().contains(&state.manifest_hash));
+        assert!(!summary.to_string().contains("cargo-fmt"));
         assert!(r.verification_retry(true, false).is_err());
         assert!(r.verification_start(&["cargo-fmt".into()], true).is_err());
         let other = t.path().join("other");
@@ -471,12 +502,18 @@ mod tests {
         let g = reg.grant(&other).unwrap();
         let other = LocalReader::from_registry(&reg, &g.workspace_id).unwrap();
         assert!(other.verification_status().is_err());
+        assert_eq!(
+            other.agent_overview().unwrap()["verification"]["state"],
+            "no_current_checkpoint"
+        );
         let guard = lock(&d).unwrap();
         assert!(r.verification_status().is_err());
+        assert!(r.agent_overview().is_err());
         assert!(clear_checkpoint(&reg).is_err());
         drop(guard);
         assert!(reg.revoke(r.workspace_id()).unwrap());
         assert!(r.verification_status().is_err());
+        assert!(r.agent_overview().is_err());
         assert!(clear_checkpoint(&reg).unwrap());
     }
     #[test]
@@ -522,6 +559,7 @@ mod tests {
         fs::write(&outside, "private").unwrap();
         symlink(&outside, d.join(FILE)).unwrap();
         assert!(r.verification_status().is_err());
+        assert!(r.agent_overview().is_err());
         assert!(clear_checkpoint(&reg).is_err());
         fs::remove_file(d.join(FILE)).unwrap();
         write(&d, &interrupted(&r)).unwrap();

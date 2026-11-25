@@ -20,6 +20,33 @@ fn success(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 #[test]
+fn local_agent_overview_reports_only_historical_counts() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("project");
+    let state = t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fixture.txt"), "fixture").unwrap();
+    success(invoke(&root, &state, &["grant", "."]));
+    let ws = success(invoke(&root, &state, &["workspaces"]));
+    let id = ws.split('\t').next().unwrap();
+    let overview = || {
+        serde_json::from_str::<Value>(&success(invoke(&root, &state, &["agent-overview", id])))
+            .unwrap()
+    };
+    assert_eq!(overview()["agent"]["state"], "no_current_checkpoint");
+    let raw=json!({"version":1,"steps":[{"id":"private_label","dependsOn":[],"operation":{"kind":"file_hash","path":"fixture.txt","sha256":hex::encode(Sha256::digest(b"fixture"))}}]}).to_string();
+    success(invoke(&root, &state, &["agent-run", id, &raw]));
+    let result = overview();
+    assert_eq!(result["agent"]["passedSteps"], 1);
+    assert_eq!(result["agent"]["state"], "passed");
+    assert_eq!(result["taskVerified"], false);
+    assert_eq!(result["verification"]["state"], "no_current_checkpoint");
+    assert!(!result.to_string().contains("private_label"));
+    assert!(!result.to_string().contains("fixture.txt"));
+    fs::write(root.join("fixture.txt"), "changed").unwrap();
+    assert_eq!(overview()["currentTreeVerified"], false);
+}
+#[test]
 #[ignore = "requires installed Cargo"]
 fn real_cargo_agent_regression_baseline_cli() {
     let t = tempfile::tempdir().unwrap();

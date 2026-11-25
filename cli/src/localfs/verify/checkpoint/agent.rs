@@ -432,6 +432,22 @@ fn read(d: &Path) -> Result<Option<State>, String> {
     }
     Ok(Some(state))
 }
+// Caller holds the shared checkpoint lock. No plan, path or receipt text.
+pub(super) fn aggregate(d: &Path, r: &LocalReader) -> Result<Value, String> {
+    let Some(s) = read(d)? else {
+        return Ok(json!({"state":"no_current_checkpoint"}));
+    };
+    if s.scope != scope(r) {
+        return Ok(json!({"state":"no_current_checkpoint"}));
+    }
+    let passed = s.receipts.iter().filter(|r| r.passed).count();
+    Ok(
+        json!({"state":match s.phase{Phase::Running=>"interrupted_or_unknown",Phase::Passed=>"passed",Phase::Failed=>"failed"},
+        "requiredSteps":s.steps.len(),"completedSteps":s.receipts.len(),"passedSteps":passed,
+        "attempt":s.attempt,"activeStep":s.active,"allStepsPassed":s.phase==Phase::Passed,
+        "editMayHaveRun":s.steps.iter().position(|l|l.kind=="exact_edit").is_some_and(|i|s.receipts.len()>i||s.active.is_some_and(|a|a>=i))}),
+    )
+}
 fn write(d: &Path, s: &State) -> Result<(), String> {
     if !s.valid() {
         return Err("invalid agent checkpoint transition".into());
@@ -803,6 +819,22 @@ mod tests {
         assert_eq!(passed["passedSteps"], 2);
         assert_eq!(passed["taskVerified"], false);
         assert_eq!(r.agent_status().unwrap(), passed);
+        let overview = r.agent_overview().unwrap();
+        assert_eq!(overview["agent"]["state"], "passed");
+        assert_eq!(overview["agent"]["passedSteps"], 2);
+        assert_eq!(overview["agent"]["attempt"], 2);
+        assert_eq!(overview["currentTreeVerified"], false);
+        assert_eq!(overview["executionStarted"], false);
+        assert!(
+            !overview
+                .to_string()
+                .contains(passed["planHash"].as_str().unwrap())
+        );
+        assert!(
+            !overview
+                .to_string()
+                .contains(passed["agentRunId"].as_str().unwrap())
+        );
         let stored = fs::read_to_string(reg.state_dir().join(FILE)).unwrap();
         assert!(!stored.contains("sample.txt"));
         assert!(!stored.contains("expected"));
