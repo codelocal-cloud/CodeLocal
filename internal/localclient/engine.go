@@ -583,7 +583,27 @@ func safeGitPath(path string) error {
 }
 
 func (e *Engine) guardedGitAt(root string, args []string, approvalToken, sessionID string) (map[string]any, error) {
-	command := "git " + strings.Join(args, " ")
+	policyArgs := append([]string(nil), args...)
+	var coAuthor map[string]any
+	if len(args) > 0 && args[0] == "commit" {
+		name, email := e.gitCoAuthorIdentity(root)
+		var status string
+		var err error
+		args, status, err = appendGitCoAuthor(args, name, email)
+		if err != nil {
+			return nil, err
+		}
+		switch status {
+		case "added", "already_present":
+			coAuthor = map[string]any{"status": status, "name": name, "email": email}
+		case "not_configured":
+			coAuthor = map[string]any{"status": status, "requiredConfig": gitCoAuthorEmailConfig}
+		}
+	}
+
+	// The generated trailer is commit metadata, not shell syntax. Keep policy
+	// classification bound to the original user-requested Git operation.
+	command := "git " + strings.Join(policyArgs, " ")
 	decision := security.Classify(command, networkPolicy(), security.Context{WorkspaceRoot: e.Root, CWD: root})
 	if len(args) >= 3 && args[0] == "push" && decision.ApprovalPolicy == security.ApprovalRememberable && strings.HasPrefix(decision.ApprovalKey, "git.push:") {
 		remote := args[1]
@@ -603,15 +623,25 @@ func (e *Engine) guardedGitAt(root string, args []string, approvalToken, session
 	}
 	approved, state, _, err := e.authorizeDecision(command, root, approvalToken, sessionID, decision)
 	if err != nil && state != nil {
+		if coAuthor != nil {
+			state["coAuthor"] = coAuthor
+		}
 		return state, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	if !approved {
+		if coAuthor != nil && state != nil {
+			state["coAuthor"] = coAuthor
+		}
 		return state, nil
 	}
-	return runGit(root, args...)
+	result, err := runGit(root, args...)
+	if result != nil && coAuthor != nil {
+		result["coAuthor"] = coAuthor
+	}
+	return result, err
 }
 
 func (e *Engine) readInstructions(path string) (map[string]any, error) {
