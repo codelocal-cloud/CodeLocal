@@ -124,7 +124,7 @@ func validGitCoAuthorEmail(email string) bool {
 }
 
 func hasGitCoAuthor(message, email string) bool {
-	for _, line := range strings.Split(message, "\n") {
+	for _, line := range gitTrailerBlock(message) {
 		line = strings.TrimSpace(line)
 		colon := strings.IndexByte(line, ':')
 		if colon < 0 || !strings.EqualFold(strings.TrimSpace(line[:colon]), "Co-authored-by") {
@@ -156,23 +156,28 @@ func appendGitTrailer(message, trailer string) string {
 	}
 
 	separator := "\n\n"
-	lines := strings.Split(message, "\n")
+	if len(gitTrailerBlock(message)) > 0 {
+		separator = "\n"
+	}
+	return message + separator + trailer
+}
+
+// A trailer block follows a nonempty subject/body separated by a blank line.
+// A conventional commit subject such as "feat: title" is not a trailer.
+func gitTrailerBlock(message string) []string {
+	lines := strings.Split(strings.TrimSpace(message), "\n")
 	start := len(lines) - 1
 	for start >= 0 && strings.TrimSpace(lines[start]) != "" {
 		start--
 	}
-	start++
-	if start < len(lines) {
-		trailerBlock := true
-		for _, line := range lines[start:] {
-			if !gitTrailerLine.MatchString(strings.TrimSpace(line)) {
-				trailerBlock = false
-				break
-			}
-		}
-		if trailerBlock {
-			separator = "\n"
+	if start < 1 || start+1 >= len(lines) {
+		return nil
+	}
+	block := lines[start+1:]
+	for _, line := range block {
+		if !gitTrailerLine.MatchString(strings.TrimSpace(line)) {
+			return nil
 		}
 	}
-	return message + separator + trailer
+	return block
 }

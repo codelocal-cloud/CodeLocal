@@ -50,6 +50,10 @@ func TestAppendGitCoAuthorCommitPreservesHumanAuthor(t *testing.T) {
 		t.Fatalf("commit message missing CodeLocal trailer: %q", args[2])
 	}
 	runGitAttributionTest(t, repo, args...)
+	parsed := runGitAttributionTest(t, repo, "log", "-1", "--format=%(trailers:key=Co-authored-by)")
+	if !strings.Contains(parsed, "Co-authored-by: CodeLocal AI <codelocal-bot@example.com>") {
+		t.Fatalf("Git did not recognize the co-author trailer: %q", parsed)
+	}
 
 	commit := runGitAttributionTest(t, repo, "show", "-s", "--format=%an <%ae>%n%B", "HEAD")
 	if !strings.Contains(commit, "Human Author <human@example.com>") {
@@ -91,6 +95,16 @@ func TestAppendGitCoAuthorDoesNotDuplicateEmail(t *testing.T) {
 	}
 	if got[2] != message {
 		t.Fatalf("existing trailer was changed: %q", got[2])
+	}
+}
+
+func TestAppendGitCoAuthorSeparatesSubjectAndIgnoresBodyMention(t *testing.T) {
+	trailer := "Co-authored-by: CodeLocal AI <" + defaultGitCoAuthorEmail + ">"
+	for _, message := range []string{"feat: update", "fix: update\n\n" + trailer + "\n\nExample text"} {
+		args, status, err := appendGitCoAuthor([]string{"commit", "-m", message}, defaultGitCoAuthor, defaultGitCoAuthorEmail)
+		if err != nil || status != "added" || args[2] != message+"\n\n"+trailer {
+			t.Fatalf("invalid attribution: %v %q %v", args, status, err)
+		}
 	}
 }
 
