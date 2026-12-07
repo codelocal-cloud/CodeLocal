@@ -1,6 +1,6 @@
-//! Beta-only local file inspection engine for the eventual compact MCP "read" tool.
-//! There is intentionally no network handler or process execution entrypoint here.
-//! All access requires a local workspace grant and is read-only.
+//! Beta-only local workspace inspection plus narrowly scoped Git operations.
+//! File reads remain read-only; Git stage/commit/push are reachable only through
+//! the one-use MCP approval gate and are confined to a granted root checkout.
 mod edit;
 mod git;
 mod index;

@@ -77,10 +77,10 @@ Available in isolated Rust beta:
   codelocal local-search-files <id> <query> [limit]   Find names with .gitignore
   codelocal local-search-text <id> <text> [limit]    Find fixed text in files
   codelocal local-edit <id> <file> <sha256> <old> <new> [--all]   Hash-safe local edit
-  codelocal mcp                      Start local-only read/search MCP stdio server
+  codelocal mcp                      Start local MCP stdio server with workspace and Git tools
   codelocal mcp --semantic           Opt in to approved local Rust Analyzer queries
-  codelocal approvals                List human-review requests for local MCP reads
-  codelocal approvals approve <id>   Grant exactly one matching MCP read request
+  codelocal approvals                List pending workspace-read and Git-operation approvals
+  codelocal approvals approve <id>   Approve exactly one matching MCP request
   codelocal approvals deny <id>      Reject a pending MCP request
   codelocal runtime                  Start beta device presence over signed WebSocket
   codelocal runtime --once           Test one authenticated runtime connection

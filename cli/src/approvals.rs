@@ -1,5 +1,5 @@
-//! Beta-only, human-reviewed local MCP read approval inbox.
-//! An MCP stdio client may request a read, but cannot approve it through MCP.
+//! Beta-only, human-reviewed local MCP approval inbox for reads and Git writes.
+//! An MCP stdio client may request an operation, but cannot approve it through MCP.
 //! Exact tool + complete canonical JSON arguments + process session are bound
 //! to an expiring one-use ticket, kept in a private, atomic local state file.
 use fs2::FileExt;
@@ -16,7 +16,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const MAX_PENDING: usize = 32;
-const MAX_ARGUMENT_BYTES: usize = 512;
+const MAX_ARGUMENT_BYTES: usize = 8 * 1024;
 const MAX_STORED_BYTES: u64 = 128 * 1024;
 const TICKET_TTL_MS: u64 = 5 * 60 * 1000;
 const APPROVED_TTL_MS: u64 = 2 * 60 * 1000;
@@ -287,6 +287,10 @@ impl ApprovalStore {
                 | "codelocal_local_read_many"
                 | "codelocal_project_map"
                 | "codelocal_git_revision"
+                | "codelocal_git_status"
+                | "codelocal_git_stage"
+                | "codelocal_git_commit"
+                | "codelocal_git_push"
                 | "codelocal_verification_status"
                 | "codelocal_agent_overview"
                 | "codelocal_symbol_search"
@@ -302,7 +306,7 @@ impl ApprovalStore {
         let serialized =
             serde_json::to_string(args).map_err(|_| "could not encode MCP arguments")?;
         if serialized.len() > MAX_ARGUMENT_BYTES {
-            return Err("MCP read arguments exceed 512-byte approval preview".into());
+            return Err("MCP approval arguments exceed the 8 KiB safety limit".into());
         }
         let digest = hex::encode(Sha256::digest(
             format!("{session}\0{tool}\0{serialized}").as_bytes(),
@@ -493,7 +497,7 @@ mod tests {
                 .check_or_queue(
                     &session(),
                     "codelocal_local_search",
-                    &serde_json::json!({"long":"x".repeat(1000)}),
+                    &serde_json::json!({"long":"x".repeat(9000)}),
                     None,
                     "beta"
                 )

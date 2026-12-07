@@ -1,6 +1,7 @@
 //! Local-only MCP JSON-RPC stdio server for Rust beta.
-//! No network listener, remote execution, terminal, editing, or cloud access.
-//! All filesystem tools require a user-granted beta workspace.
+//! No network listener, remote execution, terminal, or cloud access.
+//! Workspace reads and Git writes require a grant and exact one-use approval;
+//! Git push contacts only a remote already configured in that workspace.
 use crate::{
     approvals::{ApprovalStore, Decision, fresh_session},
     localfs::{LocalReader, RustGraphQuery, RustLspQuery},
@@ -17,6 +18,30 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MapInput {
     workspace_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GitStageInput {
+    workspace_id: String,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GitCommitInput {
+    workspace_id: String,
+    message: String,
+    expected_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GitPushInput {
+    workspace_id: String,
+    remote: Option<String>,
+    branch: Option<String>,
+    approved_destination: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +175,30 @@ fn catalog(semantic: bool) -> Value {
             "description":"Read root checkout HEAD/branch reference after exact local human approval; no Git process, object verification, working tree status or mutations",
             "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
             "annotations":{"readOnlyHint":true}
+        },
+        {
+            "name":"codelocal_git_status",
+            "description":"Read the current branch and staged, unstaged and untracked file counts in a granted root checkout; file paths are not returned",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"}},"required":["workspaceId"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":true}
+        },
+        {
+            "name":"codelocal_git_stage",
+            "description":"Stage only the explicitly listed workspace-relative paths after exact one-use human approval; credential and runtime paths are rejected",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["workspaceId","paths"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":false,"destructiveHint":true}
+        },
+        {
+            "name":"codelocal_git_commit",
+            "description":"Commit already-staged changes after exact one-use human approval. Automatically adds one CodeLocal AI Co-authored-by trailer and preserves the configured human author/committer",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":5000},"expectedPaths":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["workspaceId","message","expectedPaths"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":false,"destructiveHint":true}
+        },
+        {
+            "name":"codelocal_git_push",
+            "description":"Push the named local branch to one configured HTTPS/SSH destination after exact one-use human approval; the sanitized destination is pinned into the approval request. Force push and custom transports are blocked",
+            "inputSchema":{"type":"object","properties":{"workspaceId":{"type":"string"},"remote":{"type":"string","minLength":1,"maxLength":128},"branch":{"type":"string","minLength":1,"maxLength":512},"approvedDestination":{"type":"string","description":"Resolved, sanitized destination pinned into the local approval request"}},"required":["workspaceId"],"additionalProperties":false},
+            "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}
         },
         {
             "name":"codelocal_project_map",
@@ -333,6 +382,47 @@ fn call(name: &str, arguments: Value, registry: &Registry) -> Result<Value, Stri
             serde_json::to_value(reader.git_revision()?)
                 .map_err(|_| "could not serialize Git revision".into())
         }
+        "codelocal_git_status" => {
+            let input: MapInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid Git status arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(reader.git_status()?)
+                .map_err(|_| "could not serialize Git status".into())
+        }
+        "codelocal_git_stage" => {
+            let input: GitStageInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid Git stage arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(reader.git_stage(&input.paths)?)
+                .map_err(|_| "could not serialize Git stage result".into())
+        }
+        "codelocal_git_commit" => {
+            let input: GitCommitInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid Git commit arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(reader.git_commit(&input.message, &input.expected_paths)?)
+                .map_err(|_| "could not serialize Git commit result".into())
+        }
+        "codelocal_git_push" => {
+            let input: GitPushInput =
+                serde_json::from_value(arguments).map_err(|_| "invalid Git push arguments")?;
+            let reader = LocalReader::from_registry(registry, &input.workspace_id)
+                .map_err(|e| e.to_string())?;
+            let (remote, branch, destination) =
+                reader.resolve_push_target(input.remote.as_deref(), input.branch.as_deref())?;
+            let approved_destination = input
+                .approved_destination
+                .as_deref()
+                .ok_or("Git push approval is missing its resolved destination")?;
+            if approved_destination != destination {
+                return Err("Git push destination changed after approval".into());
+            }
+            serde_json::to_value(reader.git_push(&remote, &branch, approved_destination)?)
+                .map_err(|_| "could not serialize Git push result".into())
+        }
         "codelocal_project_map" => {
             let input: MapInput =
                 serde_json::from_value(arguments).map_err(|_| "invalid project map arguments")?;
@@ -503,7 +593,7 @@ fn dispatch_mode(
                 "protocolVersion":PROTOCOL_VERSION,
                 "serverInfo":{"name":"codelocal-rust-beta-stdio","version":env!("CARGO_PKG_VERSION")},
                 "capabilities":{"tools":{"listChanged":false}},
-                "instructions":"Local-only, human-approved one-use read/search of granted beta workspaces; no remote execution."
+                "instructions":"Local-only, human-approved one-use workspace reads and Git stage/commit/push. Git push uses only a configured remote; no remote execution or terminal."
             }),
         ),
         "ping" => rpc_result(id, json!({})),
@@ -539,7 +629,7 @@ fn dispatch_mode(
 
 fn gated_call(
     name: &str,
-    args: Value,
+    mut args: Value,
     registry: &Registry,
     approvals: &ApprovalStore,
     session: &str,
@@ -554,10 +644,33 @@ fn gated_call(
     }
     if matches!(
         name,
-        "codelocal_git_revision" | "codelocal_verification_status" | "codelocal_agent_overview"
+        "codelocal_git_revision"
+            | "codelocal_git_status"
+            | "codelocal_verification_status"
+            | "codelocal_agent_overview"
     ) {
         let _: MapInput = serde_json::from_value(args.clone())
             .map_err(|_| "invalid metadata inspection arguments")?;
+    } else if name == "codelocal_git_stage" {
+        let input: GitStageInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid Git stage arguments")?;
+        LocalReader::validate_git_paths(&input.paths)?;
+    } else if name == "codelocal_git_commit" {
+        let input: GitCommitInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid Git commit arguments")?;
+        LocalReader::validate_git_commit_message(&input.message)?;
+        LocalReader::validate_git_paths(&input.expected_paths)?;
+    } else if name == "codelocal_git_push" {
+        let input: GitPushInput =
+            serde_json::from_value(args.clone()).map_err(|_| "invalid Git push arguments")?;
+        let reader =
+            LocalReader::from_registry(registry, &input.workspace_id).map_err(|e| e.to_string())?;
+        let (remote, branch, destination) =
+            reader.resolve_push_target(input.remote.as_deref(), input.branch.as_deref())?;
+        let object = args.as_object_mut().ok_or("invalid Git push arguments")?;
+        object.insert("remote".into(), json!(remote));
+        object.insert("branch".into(), json!(branch));
+        object.insert("approvedDestination".into(), json!(destination));
     } else if matches!(
         name,
         "codelocal_brain_memories" | "codelocal_brain_experiences"
@@ -601,6 +714,10 @@ fn gated_call(
             | "codelocal_local_search"
             | "codelocal_project_map"
             | "codelocal_git_revision"
+            | "codelocal_git_status"
+            | "codelocal_git_stage"
+            | "codelocal_git_commit"
+            | "codelocal_git_push"
             | "codelocal_verification_status"
             | "codelocal_agent_overview"
             | "codelocal_symbol_search"
@@ -699,7 +816,7 @@ fn output_line(out: &mut impl Write, response: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, process::Command};
     fn setup() -> (tempfile::TempDir, Registry, String) {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
@@ -711,6 +828,141 @@ mod tests {
         let grant = registry.grant(project).unwrap();
         (temp, registry, grant.workspace_id)
     }
+    #[cfg(unix)]
+    #[test]
+    fn git_stage_commit_and_push_require_exact_one_use_approval_and_add_coauthor() {
+        let (temp, registry, id) = setup();
+        let project = temp.path().join("project");
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        for args in [
+            vec!["branch", "-M", "beta"],
+            vec!["config", "user.name", "Human Developer"],
+            vec!["config", "user.email", "human@example.com"],
+        ] {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        }
+        let remote = project.join("remote.git");
+        let bare = Command::new("git")
+            .args(["init", "--bare", "--quiet"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(bare.status.success());
+        let remote_url = format!("file://{}", remote.display());
+        let add_remote = Command::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(add_remote.status.success());
+
+        let approvals = ApprovalStore::new(registry.state_dir());
+        let session = "e".repeat(32);
+        let mut stage = json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"codelocal_git_stage",
+                "arguments":{"workspaceId":id,"paths":["main.rs"]}
+            }
+        });
+        let pending = dispatch_mode(&stage, &registry, &approvals, &session, false).unwrap();
+        let pending_data: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(pending_data["status"], "approval_required");
+        assert_eq!(pending_data["executionStarted"], false);
+        let stage_ticket = pending_data["approvalId"].as_str().unwrap().to_owned();
+        assert!(approvals.decide(&stage_ticket, true).unwrap());
+        stage["params"]["approvalId"] = json!(stage_ticket);
+        let staged = dispatch_mode(&stage, &registry, &approvals, &session, false).unwrap();
+        assert_eq!(staged["result"]["isError"], false);
+        let staged_data: Value =
+            serde_json::from_str(staged["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(staged_data["stagedFiles"], 1);
+        assert_eq!(
+            dispatch_mode(&stage, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+
+        let mut commit = json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"codelocal_git_commit",
+                "arguments":{
+                    "workspaceId":id,
+                    "message":"feat: add approved CodeLocal Git commit",
+                    "expectedPaths":["main.rs"]
+                }
+            }
+        });
+        let pending = dispatch_mode(&commit, &registry, &approvals, &session, false).unwrap();
+        let pending_data: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let commit_ticket = pending_data["approvalId"].as_str().unwrap().to_owned();
+        assert!(approvals.decide(&commit_ticket, true).unwrap());
+        let mut changed = commit.clone();
+        changed["params"]["approvalId"] = json!(commit_ticket);
+        changed["params"]["arguments"]["message"] = json!("tampered message");
+        assert_eq!(
+            dispatch_mode(&changed, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+        commit["params"]["approvalId"] = json!(commit_ticket);
+        let committed = dispatch_mode(&commit, &registry, &approvals, &session, false).unwrap();
+        assert_eq!(committed["result"]["isError"], false);
+        let commit_data: Value =
+            serde_json::from_str(committed["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(commit_data["coAuthorPresent"], true);
+        assert_eq!(commit_data["coAuthorEmail"], "noreply@codelocal.cloud");
+        let author = Command::new("git")
+            .args(["show", "-s", "--format=%an <%ae>", "HEAD"])
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(author.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&author.stdout).trim(),
+            "Human Developer <human@example.com>"
+        );
+
+        let mut push = json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                "name":"codelocal_git_push",
+                "arguments":{"workspaceId":id,"remote":"origin","branch":"beta"}
+            }
+        });
+        let pending = dispatch_mode(&push, &registry, &approvals, &session, false).unwrap();
+        let pending_data: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let push_ticket = pending_data["approvalId"].as_str().unwrap().to_owned();
+        assert!(approvals.decide(&push_ticket, true).unwrap());
+        push["params"]["approvalId"] = json!(push_ticket);
+        let pushed = dispatch_mode(&push, &registry, &approvals, &session, false).unwrap();
+        assert_eq!(pushed["result"]["isError"], false);
+        let remote_head = Command::new("git")
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["rev-parse", "refs/heads/beta"])
+            .output()
+            .unwrap();
+        assert!(remote_head.status.success());
+        assert_eq!(
+            dispatch_mode(&push, &registry, &approvals, &session, false).unwrap()["result"]["isError"],
+            true
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn git_revision_requires_exact_human_approval() {
@@ -759,8 +1011,8 @@ mod tests {
         let disabled = dispatch_mode(&request, &registry, &approvals, &session, false).unwrap();
         assert_eq!(disabled["result"]["isError"], true);
         assert!(approvals.list().unwrap().is_empty());
-        assert_eq!(catalog(false).as_array().unwrap().len(), 11);
-        assert_eq!(catalog(true).as_array().unwrap().len(), 16);
+        assert_eq!(catalog(false).as_array().unwrap().len(), 15);
+        assert_eq!(catalog(true).as_array().unwrap().len(), 20);
         let pending = dispatch_mode(&request, &registry, &approvals, &session, true).unwrap();
         let details: Value =
             serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap())
@@ -998,7 +1250,7 @@ mod tests {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 15);
         assert!(names.contains(&"codelocal_agent_overview"));
         assert!(names.contains(&"codelocal_symbol_search"));
         assert!(names.contains(&"codelocal_dependency_map"));
