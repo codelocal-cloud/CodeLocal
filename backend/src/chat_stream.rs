@@ -97,7 +97,7 @@ impl ChatInput {
 fn bounded_history(history: Vec<chat_threads::Message>, message_len: usize) -> Vec<Message> {
     let mut remaining = MAX_INPUT.saturating_sub(message_len);
     let mut pairs = Vec::new();
-    for pair in history.chunks_exact(2).rev() {
+    for pair in history.as_chunks::<2>().0.iter().rev() {
         let bytes = pair[0].content.len() + pair[1].content.len();
         if pair[0].role != "user" || pair[1].role != "assistant" || bytes > remaining {
             break;
