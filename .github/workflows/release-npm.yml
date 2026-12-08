@@ -181,7 +181,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             swift_arch: arm64
             goarch: arm64
           - runner: macos-15-intel
@@ -238,7 +238,7 @@ jobs:
   sign-native-macos:
     needs: native-macos
     if: github.repository == 'codelocal-cloud/codelocal' && github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - name: Download unsigned native macOS Computer workers
