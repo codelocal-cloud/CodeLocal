@@ -923,7 +923,10 @@ mod tests {
             serde_json::from_str(committed["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(commit_data["coAuthorPresent"], true);
-        assert_eq!(commit_data["coAuthorEmail"], "noreply@codelocal.cloud");
+        assert_eq!(
+            commit_data["coAuthorEmail"],
+            "366077135+codelocal-ai[bot]@users.noreply.github.com"
+        );
         let author = Command::new("git")
             .args(["show", "-s", "--format=%an <%ae>", "HEAD"])
             .current_dir(&project)
