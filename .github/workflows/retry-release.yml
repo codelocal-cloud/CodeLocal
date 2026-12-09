@@ -1,0 +1,64 @@
+name: Retry transient CodeLocal npm release runner failures
+
+on:
+  workflow_run:
+    workflows: ['Publish CodeLocal to npm']
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: codelocal-release-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-hosted-macos:
+    if: >-
+      github.repository == 'codelocal-cloud/CodeLocal' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retry only transient GitHub-hosted macOS runner provisioning failures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$HEAD_BRANCH" =~ ^codelocal-v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            echo "Not an immutable CodeLocal release tag; no retry."
+            exit 0
+          fi
+
+          run_attempt="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.run_attempt')"
+          if (( run_attempt >= 3 )); then
+            echo "::warning::Release $RUN_ID exhausted its automatic retry budget (attempt $run_attempt)."
+            exit 0
+          fi
+
+          jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100")"
+          retryable_count="$(jq '[.jobs[] | select(((.name | startswith("native-macos")) or .name == "sign-native-macos") and (.conclusion == "cancelled" or .conclusion == "failure") and (.runner_name == null))] | length' <<< "$jobs_json")"
+
+          if (( retryable_count == 0 )); then
+            echo "No hosted macOS runner provisioning failure detected; do not retry code, signing, or npm errors."
+            exit 0
+          fi
+
+          echo "Detected $retryable_count macOS job(s) cancelled before a hosted runner was assigned."
+          echo "Automatically rerunning release workflow (attempt $((run_attempt + 1))/3)."
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun"
+
+          {
+            echo "### CodeLocal release retry"
+            echo "- Release run: $RUN_ID"
+            echo "- Tag: $HEAD_BRANCH"
+            echo "- Previous attempt: $run_attempt"
+            echo "- Reason: GitHub-hosted macOS runner was not assigned before cancellation"
+            echo "- Action: reran the workflow automatically"
+          } >> "$GITHUB_STEP_SUMMARY"
