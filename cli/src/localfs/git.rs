@@ -226,9 +226,8 @@ const MAX_GIT_PATHS: usize = 100;
 const MAX_STAGED_PATH_BYTES: usize = 256 * 1024;
 const MAX_COMMIT_MESSAGE_BYTES: usize = 5000;
 const CODELOCAL_COAUTHOR_NAME: &str = "CodeLocal AI";
-// Verify and link this address to the dedicated CodeLocal AI GitHub account
-// for GitHub to render its avatar beside the co-author.
-const CODELOCAL_COAUTHOR_EMAIL: &str = "noreply@codelocal.cloud";
+const CODELOCAL_COAUTHOR_EMAIL: &str = "366077135+codelocal-ai[bot]@users.noreply.github.com";
+const LEGACY_COAUTHOR_EMAIL: &str = "noreply@codelocal.cloud";
 
 fn ensure_root_checkout(reader: &LocalReader) -> Result<(), String> {
     #[cfg(not(unix))]
@@ -331,27 +330,73 @@ fn safe_push_destination(raw: &str, workspace_root: &Path) -> Result<String, Str
     Err("Git push supports HTTPS/SSH remotes only; custom transports and arbitrary local paths are blocked".into())
 }
 
+fn trailer_parts(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    let key = key.trim();
+    let value = value.trim();
+    if key.is_empty()
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || value.is_empty()
+    {
+        return None;
+    }
+    Some((key, value))
+}
+
+fn trailer_block_start(lines: &[&str]) -> Option<usize> {
+    let start = lines.iter().rposition(|line| line.trim().is_empty())? + 1;
+    (start > 1
+        && start < lines.len()
+        && lines[start..]
+            .iter()
+            .all(|line| trailer_parts(line).is_some()))
+    .then_some(start)
+}
+
+fn code_local_trailer_email(line: &str) -> Option<&str> {
+    let (key, value) = trailer_parts(line)?;
+    if !key.eq_ignore_ascii_case("co-authored-by") {
+        return None;
+    }
+    let (name, email) = value.strip_suffix('>')?.rsplit_once('<')?;
+    (!name.trim().is_empty()).then_some(email)
+}
+
 fn has_code_local_trailer(message: &str) -> bool {
-    let expected = format!("<{}>", CODELOCAL_COAUTHOR_EMAIL.to_ascii_lowercase());
-    message.lines().any(|line| {
-        let Some((key, value)) = line.split_once(':') else {
-            return false;
-        };
-        key.trim().eq_ignore_ascii_case("co-authored-by")
-            && value.to_ascii_lowercase().contains(&expected)
+    let lines: Vec<_> = message.trim_end().lines().collect();
+    trailer_block_start(&lines).is_some_and(|start| {
+        lines[start..]
+            .iter()
+            .filter_map(|line| code_local_trailer_email(line))
+            .filter(|email| email.eq_ignore_ascii_case(CODELOCAL_COAUTHOR_EMAIL))
+            .count()
+            == 1
     })
 }
 
 fn with_code_local_trailer(message: &str) -> (String, bool) {
-    if has_code_local_trailer(message) {
-        return (message.trim_end_matches(['\r', '\n']).to_owned(), false);
-    }
-    let body = message.trim_end_matches(['\r', '\n']);
+    let body = message.trim_end();
+    let lines: Vec<_> = body.lines().collect();
     let trailer = format!(
         "Co-authored-by: {} <{}>",
         CODELOCAL_COAUTHOR_NAME, CODELOCAL_COAUTHOR_EMAIL
     );
-    (format!("{body}\n\n{trailer}"), true)
+    let prepared = match trailer_block_start(&lines) {
+        Some(start) => {
+            let mut updated = lines[..start].to_vec();
+            updated.extend(lines[start..].iter().copied().filter(|line| {
+                !code_local_trailer_email(line).is_some_and(|email| {
+                    email.eq_ignore_ascii_case(CODELOCAL_COAUTHOR_EMAIL)
+                        || email.eq_ignore_ascii_case(LEGACY_COAUTHOR_EMAIL)
+                })
+            }));
+            updated.push(&trailer);
+            updated.join("\n")
+        }
+        None => format!("{body}\n\n{trailer}"),
+    };
+    let changed = prepared != body;
+    (prepared, changed)
 }
 
 impl LocalReader {
@@ -545,7 +590,7 @@ impl LocalReader {
             co_author_added,
             co_author_present,
             warning: (!co_author_present).then(|| {
-                "commit was created, but a local Git hook removed the CodeLocal co-author trailer"
+                "commit was created, but its final trailer block does not contain exactly one configured CodeLocal co-author"
                     .to_string()
             }),
         })
@@ -737,6 +782,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (root, _registry, reader) = real_repository(&temp);
         let paths = vec!["src/main.rs".to_owned()];
+        git_output(&root, &["config", "committer.name", "Human Operator"]);
+        git_output(
+            &root,
+            &["config", "committer.email", "operator@example.com"],
+        );
         reader.git_stage(&paths).unwrap();
         let result = reader
             .git_commit("feat: add a local CLI feature", &paths)
@@ -747,6 +797,11 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&author.stdout).trim(),
             "Human Developer <human@example.com>"
+        );
+        let committer = git_output(&root, &["show", "-s", "--format=%cn <%ce>", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&committer.stdout).trim(),
+            "Human Operator <operator@example.com>"
         );
         let message = git_output(&root, &["show", "-s", "--format=%B", "HEAD"]);
         let trailer = format!(
@@ -765,12 +820,40 @@ mod tests {
     #[test]
     fn existing_code_local_trailer_is_not_duplicated() {
         let message = format!(
-            "feat: already attributed\n\nCo-Authored-By: CodeLocal AI <{}>\n",
+            "feat: already attributed\n\nCo-authored-by: CodeLocal AI <{}>\n",
             CODELOCAL_COAUTHOR_EMAIL
         );
-        let (prepared, added) = with_code_local_trailer(&message);
-        assert!(!added);
-        assert_eq!(prepared, message.trim_end_matches(['\r', '\n']));
+        let (prepared, changed) = with_code_local_trailer(&message);
+        assert!(!changed);
+        assert_eq!(prepared, message.trim_end());
+    }
+
+    #[test]
+    fn normalizes_legacy_and_duplicate_trailers_and_preserves_other_authors() {
+        let bot = format!("Co-authored-by: CodeLocal AI <{CODELOCAL_COAUTHOR_EMAIL}>");
+        let original = format!(
+            "feat: integrate update\n\nReviewed-by: Jane <jane@example.com>\nCo-authored-by: Human <human2@example.com>\nCo-Authored-By: CodeLocal AI <{LEGACY_COAUTHOR_EMAIL}>\n{bot}\n{bot}"
+        );
+        let (prepared, changed) = with_code_local_trailer(&original);
+        assert!(changed);
+        assert_eq!(
+            prepared,
+            format!(
+                "feat: integrate update\n\nReviewed-by: Jane <jane@example.com>\nCo-authored-by: Human <human2@example.com>\n{bot}"
+            )
+        );
+        assert!(has_code_local_trailer(&prepared));
+    }
+
+    #[test]
+    fn coauthor_example_in_the_body_does_not_suppress_the_real_trailer() {
+        let bot = format!("Co-authored-by: CodeLocal AI <{CODELOCAL_COAUTHOR_EMAIL}>");
+        let body = format!("docs: explain attribution\n\nPaste this example:\n{bot}\nThen commit.");
+        assert!(!has_code_local_trailer(&body));
+        assert_eq!(
+            with_code_local_trailer(&body),
+            (format!("{body}\n\n{bot}"), true)
+        );
     }
 
     #[test]

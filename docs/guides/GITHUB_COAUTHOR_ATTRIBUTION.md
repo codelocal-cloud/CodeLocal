@@ -12,24 +12,18 @@ CodeLocal Rust beta's local MCP server exposes four narrowly scoped Git tools:
 Every commit created through `codelocal_git_commit` includes:
 
 ```text
-Co-authored-by: CodeLocal AI <noreply@codelocal.cloud>
+Co-authored-by: CodeLocal AI <366077135+codelocal-ai[bot]@users.noreply.github.com>
 ```
 
 CodeLocal does not change `user.name`, `user.email`, author identity, committer identity, signing configuration, or repository Git config. Existing co-author trailers are preserved, and the CodeLocal trailer is not duplicated.
 
 No per-user or per-repository Git configuration is required. The co-author identity is a product default.
 
-## One-time GitHub account setup for the avatar
+## GitHub avatar
 
-GitHub renders a co-author avatar only when the trailer email is associated with a GitHub user account. The CodeLocal organization must:
+The trailer uses the CodeLocal GitHub App bot account, `codelocal-ai[bot]`, with GitHub user ID `366077135` (not the App registration ID). No mailbox verification or Git user identity change is needed for this built-in bot address. The trailer only affects co-author attribution; GitHub's **Verified** badge still depends on the commit signature.
 
-1. Create or designate a dedicated GitHub user named `CodeLocal AI`.
-2. Set that account's avatar to the CodeLocal logo.
-3. Add and verify `noreply@codelocal.cloud` on that account.
-
-The email must be reachable for GitHub's verification step. If the organization uses a different verified email for the bot account, update `CODELOCAL_COAUTHOR_EMAIL` in `cli/src/localfs/git.rs` to that exact address before releasing the CLI.
-
-The co-author trailer creates attribution; it does not create a GitHub account or avatar by itself. GitHub's **Verified** commit badge is separate and requires commit signing configured for the signing identity.
+CodeLocal preserves other co-authors and replaces the former CodeLocal address and any duplicate CodeLocal entries in the trailer block. Commits made outside the CodeLocal Git tool are not rewritten.
 
 ## Approval and safety
 
