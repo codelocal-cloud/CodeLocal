@@ -98,7 +98,7 @@ func TestReleaseWorkflowPackagesNativeMacOSComputerWorkers(t *testing.T) {
 	workflow := releaseWorkflowText(t)
 	for _, required := range []string{
 		"native-macos:",
-		"runner: macos-15",
+		"runner: macos-26",
 		"runner: macos-15-intel",
 		"swift_arch: arm64",
 		"swift_arch: x86_64",
@@ -109,7 +109,7 @@ func TestReleaseWorkflowPackagesNativeMacOSComputerWorkers(t *testing.T) {
 		"codelocal-native-unsigned-${{ matrix.goarch }}",
 		"sign-native-macos:",
 		"needs: native-macos",
-		"runs-on: macos-15",
+		"runs-on: macos-26",
 		"APPLE_CERTIFICATE_P12_BASE64",
 		"APPLE_CERTIFICATE_PASSWORD",
 		"security create-keychain",
@@ -139,7 +139,7 @@ func TestReleaseWorkflowSupportsDeveloperIDSigningAndNotarization(t *testing.T) 
 	signingJob := workflow[signIndex:publishIndex]
 
 	for _, required := range []string{
-		"runs-on: macos-15",
+		"runs-on: macos-26",
 		"APPLE_CERTIFICATE_P12_BASE64",
 		"APPLE_CERTIFICATE_PASSWORD",
 		"security create-keychain",
