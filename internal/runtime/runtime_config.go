@@ -189,7 +189,7 @@ func (r *Runtime) InstallSystemApp(ctx context.Context, appID string) (*Workspac
 func runtimeConfigEnvironment(snapshot cloud.RuntimeConfigSnapshot) map[string]string {
 	out := map[string]string{}
 	for key, value := range snapshot.Values {
-		if key == taskexecution.RuntimeSettingMaxWorktrees {
+		if key == taskexecution.RuntimeSettingMaxWorktrees || key == taskexecution.RuntimeSettingTaskBaseRef {
 			continue
 		}
 		if cloud.ValidRuntimeEnvKey(strings.TrimSpace(key)) {
@@ -235,6 +235,7 @@ func (r *Runtime) applyRuntimeSettings(settings map[string]cloud.RuntimeMaterial
 			worker.Engine.SetRuntimeEnvironment(runtimeConfigEnvironment(materialized.Snapshot), materialized.Secrets)
 			worker.Engine.SetTaskExecutionProvider(runtimeTaskExecutionProvider(materialized.Snapshot))
 			worker.Engine.SetTaskWorktreeLimit(runtimeTaskWorktreeLimit(materialized.Snapshot))
+			worker.Engine.SetTaskBaseRef(materialized.Snapshot.Values[taskexecution.RuntimeSettingTaskBaseRef])
 			active[workspaceID] = worker
 		}
 	}

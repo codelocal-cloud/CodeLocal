@@ -56,12 +56,17 @@ func taskExecutionMetadata(target taskExecutionTarget) map[string]any {
 	if !target.Active {
 		return nil
 	}
-	return map[string]any{
+	metadata := map[string]any{
 		"taskId":         target.TaskID,
 		"provider":       string(target.Provider),
 		"repositoryId":   target.Repository.ID,
 		"repositoryPath": target.Repository.RelativePath,
+		"baseRevision":   target.Binding.SourceRevision,
 	}
+	if target.Binding.SourceRef != "" {
+		metadata["baseRef"] = target.Binding.SourceRef
+	}
+	return metadata
 }
 
 func attachTaskExecutionMetadata(result map[string]any, target taskExecutionTarget, workspacePath string) map[string]any {
@@ -101,6 +106,16 @@ func (e *Engine) taskExecutionTargetForPath(ctx context.Context, args map[string
 	if err != nil {
 		return taskExecutionTarget{}, err
 	}
+	// With a base ref the worktree differs from the open checkout, so reads must
+	// bind it too; otherwise they return files the task will not be editing.
+	if !prepare && e.TaskExecutionProvider() == taskexecution.ProviderLocalWorktree {
+		if ok {
+			_, bound := taskBindingForRepository(bundle, repo)
+			prepare = !bound && bundle.BaseRef != ""
+		} else {
+			prepare = e.TaskExecutions.BaseRef() != ""
+		}
+	}
 	if prepare {
 		bundle, err = e.TaskExecutions.Ensure(ctx, taskexecution.PrepareRequest{
 			TaskID: taskID, WorkspaceID: e.WorkspaceID, WorkspaceKey: e.WorkspaceKey,
@@ -123,6 +138,21 @@ func (e *Engine) taskExecutionTargetForPath(ctx context.Context, args map[string
 		return taskExecutionTarget{}, err
 	}
 	return taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, Repository: repo, Binding: binding, Provider: bundle.Provider, FS: fs, RepositoryPath: repoPath, Active: true}, nil
+}
+
+// bindTaskBaseRef binds the repository a whole-repository Git read is about, so
+// it does not report the open checkout's branch before the first file access.
+func (e *Engine) bindTaskBaseRef(ctx context.Context, args map[string]any, opts HandleOptions) error {
+	selector := asString(args["repository"])
+	if e.TaskExecutions == nil || asString(args["path"]) != "" || selector == "" && e.Repositories.IsMulti() {
+		return nil
+	}
+	repo, err := e.Repositories.ResolveSelector(selector)
+	if err != nil {
+		return err
+	}
+	_, err = e.taskExecutionTargetForPath(ctx, args, opts, repo.RelativePath, false)
+	return err
 }
 
 func (e *Engine) taskReadFile(ctx context.Context, args map[string]any, opts HandleOptions, path string, startLine, endLine int) (map[string]any, error) {

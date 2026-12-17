@@ -120,6 +120,12 @@ func (e *Engine) TaskExecutionProvider() taskexecution.Provider {
 	return taskexecution.ProviderLocalWorktree
 }
 
+func (e *Engine) SetTaskBaseRef(ref string) {
+	if e.TaskExecutions != nil {
+		e.TaskExecutions.SetBaseRef(ref)
+	}
+}
+
 func (e *Engine) SetTaskWorktreeLimit(limit int) {
 	if e.TaskExecutions != nil {
 		e.TaskExecutions.SetMaxWorktrees(limit)
@@ -1404,11 +1410,17 @@ func (e *Engine) handle(ctx context.Context, tool string, args map[string]any, o
 		return e.verifyChanges(ctx, stringSlice(args["paths"]), asString(args["baselineId"]))
 	case "git_status":
 		if asString(args[privateTaskExecutionID]) != "" {
+			if err := e.bindTaskBaseRef(ctx, args, opts); err != nil {
+				return nil, err
+			}
 			return e.taskGitStatus(args)
 		}
 		return e.gitStatus(asString(args["repository"]))
 	case "git_diff":
 		if asString(args[privateTaskExecutionID]) != "" {
+			if err := e.bindTaskBaseRef(ctx, args, opts); err != nil {
+				return nil, err
+			}
 			return e.taskGitDiff(ctx, args, opts)
 		}
 		return e.gitDiff(asString(args["repository"]), asString(args["path"]), asBool(args["cached"], false))

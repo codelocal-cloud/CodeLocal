@@ -23,6 +23,7 @@ var (
 const (
 	DefaultMaxWorktrees        = 3
 	RuntimeSettingMaxWorktrees = "CODELOCAL_MAX_WORKTREES"
+	RuntimeSettingTaskBaseRef  = "CODELOCAL_TASK_BASE_REF"
 )
 
 type activeCheckoutLease struct {
@@ -44,6 +45,22 @@ type Manager struct {
 	retentionMu   sync.Mutex
 	maxWorktrees  int
 	worktreeInUse func(string) bool
+	baseRef       string
+}
+
+// BaseRef is the ref new Safe tasks start from; empty means the current checkout.
+func (m *Manager) BaseRef() string {
+	m.retentionMu.Lock()
+	defer m.retentionMu.Unlock()
+	return m.baseRef
+}
+
+// SetBaseRef chooses where new Safe task worktrees start, for example
+// "origin/main". It does not fetch and does not move existing tasks.
+func (m *Manager) SetBaseRef(ref string) {
+	m.retentionMu.Lock()
+	m.baseRef = strings.TrimSpace(ref)
+	m.retentionMu.Unlock()
 }
 
 func NewManager(store *Store, worktrees *LocalWorktreeProvider) *Manager {
@@ -231,6 +248,23 @@ func (m *Manager) Ensure(ctx context.Context, req PrepareRequest, requested Prov
 	if err != nil {
 		return Bundle{}, err
 	}
+	// An existing task keeps its base while it expands to more repositories.
+	req.BaseRef = m.baseRef
+	if ok {
+		req.BaseRef = existing.BaseRef
+	}
+	provider := requested
+	if ok {
+		provider = existing.Provider
+	}
+	// Fail before retention archives an older task to make room.
+	if provider == ProviderLocalWorktree && req.BaseRef != "" {
+		for _, repo := range req.Repositories {
+			if _, _, err := resolveBaseRef(ctx, repo, taskBranch(req.TaskID), req.BaseRef); err != nil {
+				return Bundle{}, err
+			}
+		}
+	}
 	if !ok {
 		if requested == ProviderLocalWorktree {
 			if err := m.enforceWorktreeLimit(ctx, req.WorkspaceKey, req.TaskID, len(req.Repositories)); err != nil {
@@ -256,6 +290,9 @@ func (m *Manager) Ensure(ctx context.Context, req PrepareRequest, requested Prov
 				releaseActiveCheckoutLease(req.WorkspaceKey, req.TaskID, ownerID)
 			}
 			return Bundle{}, err
+		}
+		if requested == ProviderLocalWorktree {
+			bundle.BaseRef = req.BaseRef
 		}
 		bundle, err = m.Store.Put(bundle)
 		if err != nil {

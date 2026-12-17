@@ -28,6 +28,7 @@ type PrepareRequest struct {
 	WorkspaceID  string
 	WorkspaceKey string
 	Repositories []repository.Checkout
+	BaseRef      string // Safe mode only; empty starts from the current checkout
 }
 
 type LocalWorktreeProvider struct{ baseDir string }
@@ -236,6 +237,48 @@ func (p *LocalWorktreeProvider) ensureWorktree(ctx context.Context, req PrepareR
 	return path, true, nil
 }
 
+// resolveBaseRef returns the commit a task worktree starts from, and the ref to
+// record for it.
+func resolveBaseRef(ctx context.Context, repo repository.Checkout, branch, baseRef string) (string, string, error) {
+	ref, recorded := baseRef, baseRef
+	if gitCommandOK(ctx, repo.Root, "show-ref", "--verify", "--quiet", "refs/heads/"+branch) {
+		ref, recorded = "refs/heads/"+branch, ""
+	}
+	head, err := gitCommand(ctx, repo.Root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", "", fmt.Errorf("%s %q is not a commit in repository %q; fetch it or change the setting", RuntimeSettingTaskBaseRef, baseRef, repo.RelativePath)
+	}
+	return head, recorded, nil
+}
+
+// prepareFromBaseRef starts a task at req.BaseRef without the authoritative
+// checkout's branch or uncommitted changes. An existing task branch wins and is
+// reported by its own tip.
+func (p *LocalWorktreeProvider) prepareFromBaseRef(ctx context.Context, req PrepareRequest, repo repository.Checkout, branch string) (RepositoryBinding, *createdWorktree, error) {
+	head, baseRef, err := resolveBaseRef(ctx, repo, branch, req.BaseRef)
+	if err != nil {
+		return RepositoryBinding{}, nil, err
+	}
+	path := p.worktreePath(req.WorkspaceKey, req.TaskID, repo)
+	if err := codelocalstate.EnsurePrivateDir(filepath.Dir(path)); err != nil {
+		return RepositoryBinding{}, nil, err
+	}
+	reused, err := validExistingWorktree(ctx, path)
+	if err != nil {
+		return RepositoryBinding{}, nil, err
+	}
+	var created *createdWorktree
+	if !reused {
+		if _, err := gitCommand(ctx, repo.Root, worktreeAddArgs(ctx, repo, path, branch, head)...); err != nil {
+			return RepositoryBinding{}, nil, err
+		}
+		created = &createdWorktree{repo: repo, path: path}
+	}
+	binding := repositoryBinding(req, repo, branch, sourceCheckoutState{head: head}, path)
+	binding.SourceRef = baseRef
+	return binding, created, nil
+}
+
 func repositoryBinding(req PrepareRequest, repo repository.Checkout, branch string, source sourceCheckoutState, path string) RepositoryBinding {
 	return RepositoryBinding{
 		RepositoryID: repo.ID, RepositoryPath: repo.RelativePath, SourceRevision: source.head,
@@ -251,6 +294,9 @@ func rollbackWorktrees(created []createdWorktree) {
 }
 
 func (p *LocalWorktreeProvider) prepareRepository(ctx context.Context, req PrepareRequest, repo repository.Checkout, branch string) (RepositoryBinding, *createdWorktree, error) {
+	if req.BaseRef != "" {
+		return p.prepareFromBaseRef(ctx, req, repo, branch)
+	}
 	source, err := sourceState(ctx, repo)
 	if err != nil {
 		return RepositoryBinding{}, nil, err
