@@ -457,13 +457,26 @@ func (e *Engine) startProcess(command string, args map[string]any, opts HandleOp
 	if logicalCWD == "" {
 		logicalCWD = "."
 	}
-	target, cwd, err := e.taskExecutionBindingForCWD(context.Background(), args, opts, logicalCWD, asString(args[privateTaskExecutionID]) != "")
+	taskID := asString(args[privateTaskExecutionID])
+	live := false
+	if taskID != "" && e.TaskExecutions != nil {
+		provider, _, _, err := e.effectiveTaskProvider(taskID)
+		if err != nil {
+			return nil, err
+		}
+		live = provider == taskexecution.ProviderActiveCheckout
+	}
+	// Safe must prepare its worktree to classify the command inside it. Live
+	// directories already exist, so the lease waits until the command is approved.
+	target, cwd, err := e.taskExecutionBindingForCWD(context.Background(), args, opts, logicalCWD, taskID != "" && !live)
 	if err != nil {
 		return nil, err
 	}
 	securityRoot := e.Root
 	if target.Active && target.FS != nil {
 		securityRoot = target.FS.Root
+	} else if live && target.Repository.Root != "" {
+		securityRoot = target.Repository.Root
 	}
 	decision := security.Classify(command, networkPolicy(), security.Context{WorkspaceRoot: securityRoot, CWD: cwd})
 	requestedSecrets, decision, secretErr := e.prepareOpaqueSecretExecution(args, command, securityRoot, cwd, decision)
@@ -480,12 +493,24 @@ func (e *Engine) startProcess(command string, args map[string]any, opts HandleOp
 	if !approved {
 		return approvalState, nil
 	}
+	if live {
+		if target, cwd, err = e.taskExecutionBindingForCWD(context.Background(), args, opts, logicalCWD, true); err != nil {
+			return nil, err
+		}
+	}
 	timeoutMs := asInt(args["timeoutMs"], 0)
 	runtimeEnv, redactValues, secretErr := e.runtimeEnvironment(requestedSecrets)
 	if secretErr != nil {
 		return nil, secretErr
 	}
-	start, err := e.Processes.Start(command, processmgr.StartOptions{CWD: cwd, DisplayCWD: logicalCWD, Timeout: time.Duration(timeoutMs) * time.Millisecond, OwnerSessionID: opts.SessionID, RequestID: opts.RequestID, UsePTY: usePTY, Cols: asInt(args["cols"], 120), Rows: asInt(args["rows"], 36), Env: runtimeEnv, RedactValues: redactValues})
+	metadata := taskExecutionMetadata(target)
+	if metadata != nil {
+		metadata["cwd"] = filepath.ToSlash(filepath.Clean(logicalCWD))
+		if head, err := runGit(cwd, "rev-parse", "HEAD"); err == nil {
+			metadata["head"] = strings.TrimSpace(asString(head["stdout"]))
+		}
+	}
+	start, err := e.Processes.Start(command, processmgr.StartOptions{TaskExecution: metadata, CWD: cwd, DisplayCWD: logicalCWD, Timeout: time.Duration(timeoutMs) * time.Millisecond, OwnerSessionID: opts.SessionID, RequestID: opts.RequestID, UsePTY: usePTY, Cols: asInt(args["cols"], 120), Rows: asInt(args["rows"], 36), Env: runtimeEnv, RedactValues: redactValues})
 	if err != nil {
 		return nil, err
 	}
@@ -502,12 +527,8 @@ func (e *Engine) startProcess(command string, args map[string]any, opts HandleOp
 		}
 	}
 	_, _ = e.History.Started(history.StartInput{WorkspaceKey: e.WorkspaceKey, ProcessID: start.ProcessID, RequestID: opts.RequestID, SessionID: opts.SessionID, CWD: logicalCWD, Command: command, RiskLevel: string(decision.RiskLevel), MatchedRules: decision.MatchedRules, Approval: approvalKind, StartedAt: start.StartedAt, ExecutionMode: start.ExecutionMode})
-	audit.Write(audit.Event{Event: "process.started", RequestID: opts.RequestID, MCPSessionID: opts.SessionID, WorkspaceKey: e.WorkspaceKey, ProcessID: start.ProcessID, RiskLevel: string(decision.RiskLevel), Detail: map[string]any{"command": decision.RedactedCommand, "cwd": logicalCWD, "approval": approvalKind, "taskExecution": taskExecutionMetadata(target)}})
-	result := snapshotMap(start)
-	if metadata := taskExecutionMetadata(target); metadata != nil {
-		result["taskExecution"] = metadata
-	}
-	return result, nil
+	audit.Write(audit.Event{Event: "process.started", RequestID: opts.RequestID, MCPSessionID: opts.SessionID, WorkspaceKey: e.WorkspaceKey, ProcessID: start.ProcessID, RiskLevel: string(decision.RiskLevel), Detail: map[string]any{"command": decision.RedactedCommand, "cwd": logicalCWD, "approval": approvalKind, "taskExecution": metadata}})
+	return snapshotMap(start), nil
 }
 
 func snapshotMap(s processmgr.Snapshot) map[string]any {
@@ -1176,6 +1197,12 @@ func learnedSkillSteps(value any) ([]learnedskills.Step, error) {
 }
 
 func (e *Engine) Handle(ctx context.Context, tool string, args map[string]any, opts HandleOptions) (any, error) {
+	result, err := e.handleOnce(ctx, tool, args, opts)
+	return result, e.redactTaskPaths(err)
+}
+
+// handleOnce applies idempotency around side-effecting tools.
+func (e *Engine) handleOnce(ctx context.Context, tool string, args map[string]any, opts HandleOptions) (any, error) {
 	key := strings.TrimSpace(opts.IdempotencyKey)
 	if !protocol.SideEffecting(tool) || key == "" {
 		return e.handle(ctx, tool, args, opts)

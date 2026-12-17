@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,9 @@ type taskExecutionTarget struct {
 	FS             *localfs.FS
 	RepositoryPath string
 	Active         bool
+	Preferred      taskexecution.Provider
+	Branch         string
+	Generation     uint64
 }
 
 func taskExecutionIdentity(args map[string]any, opts HandleOptions) (string, string) {
@@ -57,11 +61,17 @@ func taskExecutionMetadata(target taskExecutionTarget) map[string]any {
 		return nil
 	}
 	metadata := map[string]any{
-		"taskId":         target.TaskID,
-		"provider":       string(target.Provider),
-		"repositoryId":   target.Repository.ID,
-		"repositoryPath": target.Repository.RelativePath,
-		"baseRevision":   target.Binding.SourceRevision,
+		"taskId":            target.TaskID,
+		"provider":          string(target.Provider),
+		"preferredProvider": string(target.Preferred),
+		"repositoryId":      target.Repository.ID,
+		"repositoryPath":    target.Repository.RelativePath,
+		"bindingId":         target.Binding.BindingID,
+		"routeGeneration":   target.Generation,
+		"branch":            target.Branch,
+		"boundBranch":       target.Binding.BranchName,
+		"branchDrift":       target.Branch != target.Binding.BranchName,
+		"baseRevision":      target.Binding.SourceRevision,
 	}
 	if target.Binding.SourceRef != "" {
 		metadata["baseRef"] = target.Binding.SourceRef
@@ -90,10 +100,17 @@ func (e *Engine) taskExecutionTargetForPath(ctx context.Context, args map[string
 	if err := safeGitPath(workspacePath); err != nil {
 		return taskExecutionTarget{}, err
 	}
+	provider, bundle, ok, err := e.effectiveTaskProvider(taskID)
+	if err != nil {
+		return taskExecutionTarget{}, err
+	}
 	repo, repoPath, err := e.Repositories.ResolvePath(workspacePath)
 	if err != nil {
+		if err := rejectNestedCheckout(e.Root, workspacePath, workspacePath); err != nil {
+			return taskExecutionTarget{}, err
+		}
 		target := taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, FS: e.FS, RepositoryPath: workspacePath}
-		if e.TaskExecutionProvider() == taskexecution.ProviderActiveCheckout {
+		if provider == taskexecution.ProviderActiveCheckout {
 			target.Provider = taskexecution.ProviderActiveCheckout
 			return target, nil
 		}
@@ -102,8 +119,7 @@ func (e *Engine) taskExecutionTargetForPath(ctx context.Context, args map[string
 		}
 		return target, nil
 	}
-	bundle, ok, err := e.TaskExecutions.Store.Get(e.WorkspaceKey, taskID)
-	if err != nil {
+	if err := rejectNestedCheckout(repo.Root, repoPath, workspacePath); err != nil {
 		return taskExecutionTarget{}, err
 	}
 	// With a base ref the worktree differs from the open checkout, so reads must
@@ -129,15 +145,25 @@ func (e *Engine) taskExecutionTargetForPath(ctx context.Context, args map[string
 	if !ok {
 		return taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, Repository: repo, FS: e.FS, RepositoryPath: workspacePath}, nil
 	}
-	binding, bound := taskBindingForRepository(bundle, repo)
+	binding, bound, err := taskBindingFor(bundle, repo)
+	if err != nil {
+		return taskExecutionTarget{}, err
+	}
 	if !bound {
 		return taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, Repository: repo, FS: e.FS, RepositoryPath: workspacePath}, nil
+	}
+	checkout, err := taskexecution.VerifyBinding(repo.Root, binding)
+	if err != nil {
+		return taskExecutionTarget{}, fmt.Errorf("task checkout for %q: %w", repo.RelativePath, err)
 	}
 	fs, err := localfs.New(binding.LocalPath)
 	if err != nil {
 		return taskExecutionTarget{}, err
 	}
-	return taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, Repository: repo, Binding: binding, Provider: bundle.Provider, FS: fs, RepositoryPath: repoPath, Active: true}, nil
+	if err := rejectNestedCheckout(fs.Root, repoPath, workspacePath); err != nil {
+		return taskExecutionTarget{}, err
+	}
+	return taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, Repository: repo, Binding: binding, Provider: bundle.Provider, FS: fs, RepositoryPath: repoPath, Active: true, Preferred: e.TaskExecutionProvider(), Branch: checkout.Branch, Generation: bundle.Lease.Generation}, nil
 }
 
 // bindTaskBaseRef binds the repository a whole-repository Git read is about, so
@@ -420,63 +446,65 @@ func (e *Engine) taskPreflight(args map[string]any, opts HandleOptions) (map[str
 }
 
 func (e *Engine) taskExecutionBindingForCWD(ctx context.Context, args map[string]any, opts HandleOptions, cwd string, prepare bool) (taskExecutionTarget, string, error) {
-	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
-		cwd = "."
-	}
+	cwd = filepath.ToSlash(filepath.Clean(strings.TrimSpace(cwd)))
 	taskID, ownerID := taskExecutionIdentity(args, opts)
 	if taskID == "" || e.TaskExecutions == nil {
 		absolute, err := e.cwd(cwd)
 		return taskExecutionTarget{}, absolute, err
 	}
-	if cwd == "." && e.TaskExecutionProvider() == taskexecution.ProviderActiveCheckout {
-		absolute, err := e.cwd(cwd)
-		return taskExecutionTarget{
-			TaskID: taskID, OwnerID: ownerID, Provider: taskexecution.ProviderActiveCheckout,
-			FS: e.FS, RepositoryPath: ".",
-		}, absolute, err
-	}
-	if cwd != "." {
-		target, err := e.taskExecutionTargetForPath(ctx, args, opts, cwd, prepare)
+	route := cwd
+	if cwd == "." {
+		provider, bundle, ok, err := e.effectiveTaskProvider(taskID)
 		if err != nil {
 			return taskExecutionTarget{}, "", err
 		}
-		if target.Active {
-			return target, target.FS.Root, nil
+		repos := e.Repositories.All()
+		// Live Project keeps "." at the workspace root unless the root is itself
+		// a repository, which must go through the binding and its lease.
+		rootRepository := false
+		for _, repo := range repos {
+			rootRepository = rootRepository || repo.RelativePath == "."
 		}
-		absolute, err := e.cwd(cwd)
-		return target, absolute, err
+		live := provider == taskexecution.ProviderActiveCheckout
+		if live && !rootRepository {
+			absolute, err := e.cwd(cwd)
+			return taskExecutionTarget{
+				TaskID: taskID, OwnerID: ownerID, Provider: provider,
+				FS: e.FS, RepositoryPath: ".",
+			}, absolute, err
+		}
+		switch {
+		case live:
+		case ok && len(bundle.RepositoryBindings) == 1:
+			repo, err := e.boundRepository(bundle.RepositoryBindings[0])
+			if err != nil {
+				return taskExecutionTarget{}, "", err
+			}
+			route = repo.RelativePath
+		case len(repos) == 1:
+			route = repos[0].RelativePath
+		case prepare:
+			return taskExecutionTarget{}, "", fmt.Errorf("task-isolated terminal execution in a multi-repository workspace requires cwd to identify a repository")
+		default:
+			absolute, err := e.cwd(cwd)
+			return taskExecutionTarget{}, absolute, err
+		}
 	}
-	bundle, ok, err := e.TaskExecutions.Store.Get(e.WorkspaceKey, taskID)
+	target, err := e.taskExecutionTargetForPath(ctx, args, opts, route, prepare)
 	if err != nil {
 		return taskExecutionTarget{}, "", err
 	}
-	if ok && len(bundle.RepositoryBindings) == 1 {
-		binding := bundle.RepositoryBindings[0]
-		for _, repo := range e.Repositories.All() {
-			if repo.ID == binding.RepositoryID && repo.RelativePath == binding.RepositoryPath {
-				fs, err := localfs.New(binding.LocalPath)
-				if err != nil {
-					return taskExecutionTarget{}, "", err
-				}
-				target := taskExecutionTarget{TaskID: taskID, OwnerID: ownerID, Repository: repo, Binding: binding, Provider: bundle.Provider, FS: fs, RepositoryPath: ".", Active: true}
-				return target, fs.Root, nil
-			}
-		}
+	if !target.Active {
+		absolute, err := e.cwd(cwd)
+		return target, absolute, err
 	}
-	if len(e.Repositories.All()) == 1 {
-		repo := e.Repositories.All()[0]
-		target, err := e.taskExecutionTargetForPath(ctx, args, opts, repo.RelativePath, prepare)
-		if err != nil {
-			return taskExecutionTarget{}, "", err
-		}
-		if target.Active {
-			return target, target.FS.Root, nil
-		}
+	// Never fall back to the checkout root for a directory it does not contain.
+	absolute, err := target.FS.Existing(target.RepositoryPath)
+	if err != nil {
+		return taskExecutionTarget{}, "", fmt.Errorf("resolve task cwd %q in the bound checkout: %w", cwd, err)
 	}
-	if prepare {
-		return taskExecutionTarget{}, "", fmt.Errorf("task-isolated terminal execution in a multi-repository workspace requires cwd to identify a repository")
+	if info, err := os.Stat(absolute); err != nil || !info.IsDir() {
+		return taskExecutionTarget{}, "", fmt.Errorf("task cwd %q must be a directory in the bound checkout", cwd)
 	}
-	absolute, err := e.cwd(cwd)
-	return taskExecutionTarget{}, absolute, err
+	return target, absolute, nil
 }

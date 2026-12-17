@@ -27,32 +27,24 @@ func (e *Engine) taskGitTarget(ctx context.Context, args map[string]any, opts Ha
 	if err != nil {
 		return taskGitTarget{}, err
 	}
-	taskID := strings.TrimSpace(asString(args[privateTaskExecutionID]))
-	if taskID == "" || e.TaskExecutions == nil {
-		return taskGitTarget{Repository: repo, Root: repo.Root, RepoPath: repoPath}, nil
-	}
-	bundle, ok, err := e.TaskExecutions.Store.Get(e.WorkspaceKey, taskID)
-	if err != nil {
-		return taskGitTarget{}, err
-	}
-	if ok {
-		if binding, bound := taskBindingForRepository(bundle, repo); bound {
-			return taskGitTarget{Repository: repo, Root: binding.LocalPath, RepoPath: repoPath, Binding: binding, Provider: bundle.Provider, Active: true}, nil
-		}
-	}
-	if !prepare {
-		return taskGitTarget{Repository: repo, Root: repo.Root, RepoPath: repoPath}, nil
+	plain := taskGitTarget{Repository: repo, Root: repo.Root, RepoPath: repoPath}
+	if strings.TrimSpace(asString(args[privateTaskExecutionID])) == "" || e.TaskExecutions == nil {
+		return plain, nil
 	}
 	workspacePath := repo.RelativePath
 	if path != "" {
 		workspacePath = path
 	}
-	target, err := e.taskExecutionTargetForPath(ctx, args, opts, workspacePath, true)
+	// Same resolver as read/edit/terminal, so mutations also renew the lease.
+	target, err := e.taskExecutionTargetForPath(ctx, args, opts, workspacePath, prepare)
 	if err != nil {
 		return taskGitTarget{}, err
 	}
 	if !target.Active {
-		return taskGitTarget{}, errors.New("task Git mutation requires a repository execution binding")
+		if prepare {
+			return taskGitTarget{}, errors.New("task Git mutation requires a repository execution binding")
+		}
+		return plain, nil
 	}
 	return taskGitTarget{Repository: repo, Root: target.Binding.LocalPath, RepoPath: repoPath, Binding: target.Binding, Provider: target.Provider, Active: true}, nil
 }
@@ -105,9 +97,15 @@ func (e *Engine) taskGitStatus(args map[string]any) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		binding, bound := taskBindingForRepository(bundle, repo)
+		binding, bound, err := taskBindingFor(bundle, repo)
+		if err != nil {
+			return nil, err
+		}
 		if !bound {
 			return e.gitStatus(selector)
+		}
+		if _, err := e.boundRepository(binding); err != nil {
+			return nil, err
 		}
 		result, err := runGit(binding.LocalPath, "status", "--short", "--branch")
 		return attachTaskGitMetadata(result, args, repo, bundle.Provider, true), err
@@ -117,9 +115,9 @@ func (e *Engine) taskGitStatus(args map[string]any) (map[string]any, error) {
 	bindings := append([]taskexecution.RepositoryBinding(nil), bundle.RepositoryBindings...)
 	sort.Slice(bindings, func(i, j int) bool { return bindings[i].RepositoryPath < bindings[j].RepositoryPath })
 	for _, binding := range bindings {
-		repo, err := e.Repositories.ResolveSelector(binding.RepositoryID)
+		repo, err := e.boundRepository(binding)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		item, err := taskGitStatusItem(args, repo, binding.LocalPath, bundle.Provider)
 		if err != nil {
@@ -167,9 +165,9 @@ func (e *Engine) taskGitDiff(ctx context.Context, args map[string]any, opts Hand
 	items := []map[string]any{}
 	var combined strings.Builder
 	for _, binding := range bundle.RepositoryBindings {
-		repo, resolveErr := e.Repositories.ResolveSelector(binding.RepositoryID)
+		repo, resolveErr := e.boundRepository(binding)
 		if resolveErr != nil {
-			continue
+			return nil, resolveErr
 		}
 		gitArgs := []string{"diff", "--no-ext-diff", "--unified=3"}
 		if cached {
@@ -257,9 +255,11 @@ func (e *Engine) taskGitStage(ctx context.Context, args map[string]any, opts Han
 	if err != nil {
 		return nil, err
 	}
-	target, err := e.taskGitTarget(ctx, args, opts, repo.ID, paths[0], true)
-	if err != nil {
-		return nil, err
+	var target taskGitTarget
+	for _, path := range paths {
+		if target, err = e.taskGitTarget(ctx, args, opts, repo.ID, path, true); err != nil {
+			return nil, err
+		}
 	}
 	gitArgs := []string{"add", "--"}
 	if unstage {
