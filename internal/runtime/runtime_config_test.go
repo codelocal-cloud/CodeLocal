@@ -12,6 +12,7 @@ func TestRuntimeConfigEnvironmentExportsOnlyNonSecretEnvKeys(t *testing.T) {
 	snapshot := cloud.RuntimeConfigSnapshot{Values: map[string]string{
 		"FFMPEG_PATH": "ffmpeg", "video.aspect": "9:16",
 		taskexecution.RuntimeSettingMaxWorktrees: "3",
+		taskexecution.RuntimeSettingTaskBaseRef:  "origin/main",
 	}}
 	env := runtimeConfigEnvironment(snapshot)
 	if env["FFMPEG_PATH"] != "ffmpeg" {
@@ -25,6 +26,9 @@ func TestRuntimeConfigEnvironmentExportsOnlyNonSecretEnvKeys(t *testing.T) {
 	}
 	if _, ok := env[taskexecution.RuntimeSettingMaxWorktrees]; ok {
 		t.Fatal("internal worktree setting leaked into task environment")
+	}
+	if _, ok := env[taskexecution.RuntimeSettingTaskBaseRef]; ok {
+		t.Fatal("internal base ref setting leaked into task environment")
 	}
 }
 

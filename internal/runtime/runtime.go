@@ -26,6 +26,7 @@ import (
 	"github.com/0xmarkhydra/codelocal/internal/projectidentity"
 	"github.com/0xmarkhydra/codelocal/internal/protocol"
 	"github.com/0xmarkhydra/codelocal/internal/security"
+	"github.com/0xmarkhydra/codelocal/internal/taskexecution"
 	usagecalc "github.com/0xmarkhydra/codelocal/internal/usage"
 	"github.com/0xmarkhydra/codelocal/internal/version"
 	"github.com/0xmarkhydra/codelocal/internal/workspace"
@@ -583,6 +584,7 @@ func newWorkspaceWorker(r *Runtime, w workspace.Workspace) (*WorkspaceWorker, er
 	engine.SetRuntimeEnvironment(runtimeConfigEnvironment(setting.Snapshot), setting.Secrets)
 	engine.SetTaskExecutionProvider(runtimeTaskExecutionProvider(setting.Snapshot))
 	engine.SetTaskWorktreeLimit(runtimeTaskWorktreeLimit(setting.Snapshot))
+	engine.SetTaskBaseRef(setting.Snapshot.Values[taskexecution.RuntimeSettingTaskBaseRef])
 	worker := &WorkspaceWorker{Runtime: r, Workspace: w, Engine: engine, done: make(chan struct{}), calls: map[string]context.CancelFunc{}}
 	worker.lastUsed.Store(time.Now().UnixMilli())
 	return worker, nil

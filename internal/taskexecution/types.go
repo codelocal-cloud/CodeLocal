@@ -32,6 +32,7 @@ type RepositoryBinding struct {
 	RepositoryID            string `json:"repositoryId"`
 	RepositoryPath          string `json:"repositoryPath"`
 	SourceRevision          string `json:"sourceRevision"`
+	SourceRef               string `json:"sourceRef,omitempty"`
 	SourceDirty             bool   `json:"sourceDirty,omitempty"`
 	SourceStatusFingerprint string `json:"sourceStatusFingerprint,omitempty"`
 	BranchName              string `json:"branchName,omitempty"`
@@ -57,6 +58,7 @@ type Bundle struct {
 	RuntimeGeneration  RuntimeGeneration   `json:"runtimeGeneration,omitempty"`
 	State              State               `json:"state"`
 	RepositoryBindings []RepositoryBinding `json:"repositoryBindings"`
+	BaseRef            string              `json:"baseRef,omitempty"` // fixed when the task is created
 	Lease              Lease               `json:"lease,omitempty"`
 	CreatedAt          time.Time           `json:"createdAt"`
 	UpdatedAt          time.Time           `json:"updatedAt"`
