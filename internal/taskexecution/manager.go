@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0xmarkhydra/codelocal/internal/localfs"
 	"github.com/0xmarkhydra/codelocal/internal/repository"
 )
 
@@ -141,7 +142,7 @@ func activeCheckoutKey(path string) string {
 	if path == "" {
 		return ""
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	if resolved, err := localfs.RealPath(path); err == nil {
 		path = resolved
 	}
 	if absolute, err := filepath.Abs(path); err == nil {
@@ -316,6 +317,7 @@ func (m *Manager) Ensure(ctx context.Context, req PrepareRequest, requested Prov
 			return Bundle{}, err
 		}
 	}
+	rekeyed := rekeyBindings(existing.RepositoryBindings, req.Repositories)
 	missing, err := missingRepositories(existing.RepositoryBindings, req.Repositories)
 	if err != nil {
 		if activeLeaseHeld {
@@ -329,6 +331,12 @@ func (m *Manager) Ensure(ctx context.Context, req PrepareRequest, requested Prov
 			releaseActiveCheckoutLease(req.WorkspaceKey, req.TaskID, ownerID)
 		}
 		return Bundle{}, err
+	}
+	if rekeyed {
+		claimed.RepositoryBindings = existing.RepositoryBindings
+		if claimed, err = m.Store.Put(claimed); err != nil {
+			return Bundle{}, err
+		}
 	}
 	if len(missing) == 0 {
 		return claimed, nil

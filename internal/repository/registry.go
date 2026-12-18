@@ -3,6 +3,7 @@ package repository
 import (
 	"errors"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -96,6 +97,14 @@ func cleanWorkspacePath(value string) (string, error) {
 	return filepath.ToSlash(clean), nil
 }
 
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		// Callers slice by length, so folded matches must keep it.
+		return len(a) == len(b) && strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 // ResolvePath returns the deepest repository checkout owning a workspace-relative
 // path and the same path rewritten relative to that repository root.
 func (r *Registry) ResolvePath(workspacePath string) (Checkout, string, error) {
@@ -107,7 +116,7 @@ func (r *Registry) ResolvePath(workspacePath string) (Checkout, string, error) {
 	bestDepth := -1
 	for _, repo := range r.checkouts {
 		rel := repo.RelativePath
-		matches := rel == "." || clean == rel || strings.HasPrefix(clean, rel+"/")
+		matches := rel == "." || samePath(clean, rel) || len(clean) > len(rel) && clean[len(rel)] == '/' && samePath(clean[:len(rel)], rel)
 		if !matches {
 			continue
 		}
@@ -125,10 +134,10 @@ func (r *Registry) ResolvePath(workspacePath string) (Checkout, string, error) {
 	}
 	repoPath := clean
 	if best.RelativePath != "." {
-		if clean == best.RelativePath {
+		if len(clean) == len(best.RelativePath) {
 			repoPath = "."
 		} else {
-			repoPath = strings.TrimPrefix(clean, best.RelativePath+"/")
+			repoPath = clean[len(best.RelativePath)+1:]
 		}
 	}
 	return best, repoPath, nil

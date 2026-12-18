@@ -201,6 +201,16 @@ func (e *Engine) taskVerifyChanges(ctx context.Context, args map[string]any, opt
 	if !ok {
 		return e.verifyChanges(ctx, paths, baselineID)
 	}
+	for _, path := range paths {
+		if _, err := e.taskExecutionTargetForPath(ctx, args, opts, path, false); err != nil {
+			return nil, err
+		}
+	}
+	for _, binding := range bundle.RepositoryBindings {
+		if _, err := e.boundRepository(binding); err != nil {
+			return nil, err
+		}
+	}
 	if len(paths) == 0 {
 		paths = e.taskChangedPaths(bundle)
 	}

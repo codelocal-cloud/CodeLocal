@@ -56,6 +56,7 @@ type Record struct {
 	Command        string
 	CWD            string
 	DisplayCWD     string
+	TaskExecution  map[string]any
 	StartedAt      int64
 	LastActivityAt int64
 	Status         Status
@@ -80,6 +81,7 @@ type Snapshot struct {
 	PID            int            `json:"pid,omitempty"`
 	Command        string         `json:"command"`
 	CWD            string         `json:"cwd"`
+	TaskExecution  map[string]any `json:"taskExecution,omitempty"`
 	StartedAt      int64          `json:"startedAt"`
 	LastActivityAt int64          `json:"lastActivityAt"`
 	Status         Status         `json:"status"`
@@ -96,6 +98,7 @@ type Snapshot struct {
 type StartOptions struct {
 	CWD            string
 	DisplayCWD     string
+	TaskExecution  map[string]any
 	Timeout        time.Duration
 	OwnerSessionID string
 	RequestID      string
@@ -289,7 +292,7 @@ func (m *Manager) Start(command string, options StartOptions) (Snapshot, error) 
 		return Snapshot{}, err
 	}
 	now := time.Now().UnixMilli()
-	record := &Record{ProcessID: id(), WorkspaceKey: m.workspaceKey, OwnerSessionID: options.OwnerSessionID, RequestID: options.RequestID, Command: command, CWD: options.CWD, DisplayCWD: options.DisplayCWD, StartedAt: now, LastActivityAt: now, Status: StatusRunning, ExecutionMode: "host-policy", redactValues: append([]string(nil), options.RedactValues...)}
+	record := &Record{ProcessID: id(), WorkspaceKey: m.workspaceKey, OwnerSessionID: options.OwnerSessionID, RequestID: options.RequestID, Command: command, CWD: options.CWD, DisplayCWD: options.DisplayCWD, TaskExecution: options.TaskExecution, StartedAt: now, LastActivityAt: now, Status: StatusRunning, ExecutionMode: "host-policy", redactValues: append([]string(nil), options.RedactValues...)}
 	m.records[record.ProcessID] = record
 	if record.RequestID != "" {
 		m.requestToProcess[record.RequestID] = record.ProcessID
@@ -543,7 +546,7 @@ func (m *Manager) Snapshot(processID string, stdoutCursor, stderrCursor *int64) 
 	if record == nil {
 		return Snapshot{}, errors.New("unknown processId")
 	}
-	return Snapshot{ProcessID: record.ProcessID, WorkspaceKey: record.WorkspaceKey, OwnerSessionID: record.OwnerSessionID, PID: record.PID, Command: security.RedactCommand(record.Command), CWD: m.displayCWD(record), StartedAt: record.StartedAt, LastActivityAt: record.LastActivityAt, Status: record.Status, Running: record.Status == StatusRunning, ExitCode: record.ExitCode, Signal: record.Signal, TimeoutAt: record.TimeoutAt, PTY: record.PTY, ExecutionMode: record.ExecutionMode, Stdout: sanitizeProcessOutput(record, readBuffer(record.Stdout, stdoutCursor)), Stderr: sanitizeProcessOutput(record, readBuffer(record.Stderr, stderrCursor))}, nil
+	return Snapshot{ProcessID: record.ProcessID, WorkspaceKey: record.WorkspaceKey, OwnerSessionID: record.OwnerSessionID, PID: record.PID, Command: security.RedactCommand(record.Command), CWD: m.displayCWD(record), TaskExecution: record.TaskExecution, StartedAt: record.StartedAt, LastActivityAt: record.LastActivityAt, Status: record.Status, Running: record.Status == StatusRunning, ExitCode: record.ExitCode, Signal: record.Signal, TimeoutAt: record.TimeoutAt, PTY: record.PTY, ExecutionMode: record.ExecutionMode, Stdout: sanitizeProcessOutput(record, readBuffer(record.Stdout, stdoutCursor)), Stderr: sanitizeProcessOutput(record, readBuffer(record.Stderr, stderrCursor))}, nil
 }
 
 func (m *Manager) List() []map[string]any {

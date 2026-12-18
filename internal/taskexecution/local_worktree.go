@@ -188,7 +188,9 @@ func snapshotSourceChanges(ctx context.Context, repo repository.Checkout, target
 		return err
 	}
 	for _, item := range bytes.Split(untracked, []byte{0}) {
-		if len(item) == 0 {
+		// Git lists a nested repository or worktree as "dir/": it is another
+		// checkout, not part of this repository's source.
+		if len(item) == 0 || bytes.HasSuffix(item, []byte{'/'}) {
 			continue
 		}
 		if err := copyUntrackedSourceFile(repo.Root, targetRoot, string(item)); err != nil {
@@ -197,6 +199,9 @@ func snapshotSourceChanges(ctx context.Context, repo repository.Checkout, target
 	}
 	return nil
 }
+
+// BaseDir is the private directory holding task worktrees.
+func (p *LocalWorktreeProvider) BaseDir() string { return p.baseDir }
 
 func validExistingWorktree(ctx context.Context, path string) (bool, error) {
 	info, err := os.Stat(path)

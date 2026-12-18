@@ -69,7 +69,7 @@ func indexNoisePath(relative string) bool {
 }
 
 func New(root string) (*FS, error) {
-	real, err := filepath.EvalSymlinks(root)
+	real, err := RealPath(root)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +200,7 @@ func (f *FS) Existing(relative string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(candidate)
+	real, err := RealPath(candidate)
 	if err != nil {
 		return "", err
 	}
@@ -221,14 +221,14 @@ func (f *FS) WritePath(relative string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(candidate), 0o755); err != nil {
 		return "", err
 	}
-	realParent, err := filepath.EvalSymlinks(filepath.Dir(candidate))
+	realParent, err := RealPath(filepath.Dir(candidate))
 	if err != nil {
 		return "", err
 	}
 	if !f.inside(realParent) {
 		return "", errors.New("parent directory escapes PROJECT_ROOT")
 	}
-	if real, err := filepath.EvalSymlinks(candidate); err == nil {
+	if real, err := RealPath(candidate); err == nil {
 		if !f.inside(real) {
 			return "", errors.New("existing file escapes PROJECT_ROOT")
 		}
